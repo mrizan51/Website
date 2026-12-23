@@ -1,0 +1,17 @@
+{
+ "note": "Bills on hand, from the handwritten list dated 11/12/26 headed 'Federal Bank'. [invoice, item, buyer, amount US$, note]",
+ "date": "11/12/2026",
+ "bank": "Federal Bank",
+ "bills": [
+  ["PEI/65/2026-27", "Tuna",     "Zoom",         47850.00, ""],
+  ["PEI/68/2026-27", "HOSO",     "New Wind",     59546.25, ""],
+  ["PEI/69/2026-27", "Shrimp",   "Koyo",        130266.00, ""],
+  ["PEI/70/2026-27", "Mackerel", "Irfan",        53699.00, ""],
+  ["PEI/71/2026-27", "Mackerel", "Irfan",        47483.50, ""],
+  ["PEI/72/2026-27", "Shrimp",   "Koyo",        128500.00, ""],
+  ["PEI/73/2026-27", "Tuna",     "Zoom",         49880.00, ""],
+  ["PEI/74/2026-27", "Shrimp",   "Escal",        78288.00, "90 day LC"],
+  ["PEI/75/2026-27", "Shrimp",   "Kon Trading", 126400.00, ""],
+  ["PEI/76/2026-27", "Shrimp",   "Nippon",      141526.80, "JA6883"]
+ ]
+}

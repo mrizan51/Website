@@ -223,56 +223,50 @@ node tools/build-bills-docx.js bills/PEI-Bills-on-Hand.docx --fx 90 --date 30.09
 ### Bills register (Excel)
 
 [`bills-register/PEI-Bills-Register.xlsx`](bills-register/PEI-Bills-Register.xlsx)
-keeps the bills day by day, for the partners: four sheets, 15,418 live formulas,
-room for 1,000 bills, loaded with the 23 bills above.
+keeps the bills day by day, for the partners: four sheets, room for 1,000 bills.
+It holds the 10 bills on hand at Federal Bank on the list of 11/12/2026,
+US$ 863,439.55, and the 23 from 30/09/2026, closed as *Settled* because the new
+list no longer has them.
 
 | Sheet | What it is |
 |---|---|
 | `Summary` | the partners' page — opens first, prints on one A4 page |
 | `Bills` | the register: one row per bill, open or closed |
-| `Lists` | items and buyers for the dropdowns |
+| `Lists` | items, buyers and banks for the dropdowns — three separate lists |
 | `Read me` | the daily routine |
 
-**On `Bills`** the white columns are typed — invoice no, invoice date, item,
-buyer, amount, advance received and date, realised and date, *Close as*, note.
-Everything to the right is worked out:
+**Every bill has its own exchange rate**, marked *Forward* (booked) or *Spot*.
+Until a rate is typed the bill is valued at today's spot, one yellow cell on
+`Summary`, and shows in grey italics. No rupee total is a dollar total times one
+rate; each is added up bill by bill:
 
 ```
 Received = Advance + Realised          Balance = Amount − Received
-Balance (₹) = Balance × the US$ → ₹ rate on Summary
+Balance (₹) = Balance × the bill's own rate, or today's spot until it has one
 ```
 
-and a **Status** in words: *On hand*, *Advance received*, *Part realised* or
-*Amount missing* (the bills on hand), *Realised* (grey) or *Cancelled* (grey,
-struck through). A bill is closed by realising it, or with *Close as: Settled*
-when the bank paid short, or *Close as: Cancelled* — never by clearing the row,
-so the register keeps its whole history. Clearing a row is only for a line typed
-in error, and the empty row is ignored.
+**Any buyer can take any item.** The two are separate columns, separate lists and
+separate tables on `Summary`; nothing pairs them.
 
-**`Summary`** shows the bills on hand, what was billed, what has come in against
-them and the balance, in US$ and ₹; the balance by buyer, largest first, with a
-share bar; ageing from the invoice date (0–30, 31–60, 61–90, over 90 days, no
-date); the advances received; and every open bill. *As at* follows today's date
-by itself; *US$ → ₹* is one cell that every rupee figure uses.
+**`Summary`** shows the bills on hand, billed, received and balance in US$ and ₹;
+the balance by buyer and by item; how much is booked forward, how much is at spot
+and the average rate of each; ageing; advances; and every open bill with its rate.
 
-**Checks flag themselves**: pink on `Bills` and a red line on `Summary` when two
-rows share an invoice no, a row has an amount but no invoice no (or the
-reverse), or more has been received than billed. A bill over 90 days shows red.
+**Status** is worked out: *On hand*, *Advance received*, *Part realised* or
+*Amount missing* (on hand); *Realised*; *Settled*; *Cancelled*. A bill is closed,
+never deleted, so the register keeps its history. Pink on `Bills` and a red line
+on `Summary` flag a repeated invoice no, a missing invoice no or amount, more
+received than billed, a forward with no rate, and a rate with no Forward or Spot.
+Locks are as on the other workbooks.
 
-**Protection** is as on the other workbooks — only the white `Bills` columns,
-the `Lists`, and the two yellow cells on `Summary` take typing; rows cannot be
-deleted; filtering still works.
-
-Verified against an independent model, then through a simulated day of edits:
-a bill realised in full, a part payment, a short payment settled, a
-cancellation, a deleted line, a new bill, a duplicate invoice no, a missing
-amount, an over-receipt and invoice dates for ageing. Then 43 open bills across
-28 buyers, to prove the totals stay whole when the lists overflow.
+A new bills-on-hand list goes in as a small JSON file: bills on it are added or
+updated, open bills it leaves out are closed as *Settled* with a note.
 
 ```
-python tools/build-bills-xlsx.py out.xlsx --from <live.xlsx>   # 1. build, keeping entered bills
-python <xlsx-skill>/scripts/recalc.py out.xlsx 300             # 2. cache values
-python tools/build-bills-xlsx.py --relock out.xlsx             # 3. restore locks
+python tools/build-bills-xlsx.py out.xlsx --from <live.xlsx> [--on-hand tools/bills-on-hand-2026-12-11.json]
+python <xlsx-skill>/scripts/recalc.py out.xlsx 280            # cache values
+python tools/build-bills-xlsx.py --relock out.xlsx            # locks and solid share bars
+python tools/test-bills-register.py out.xlsx /tmp/bt          # against an independent calculation
 ```
 
 ## Purchase statement (Google Sheets)

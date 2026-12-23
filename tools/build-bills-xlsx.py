@@ -4,22 +4,32 @@ with a one-page Summary the partners can open or receive as a PDF.
 
     python tools/build-bills-xlsx.py out.xlsx                    # seeded from bills/index.html
     python tools/build-bills-xlsx.py out.xlsx --from live.xlsx   # keep the bills already entered
+    python tools/build-bills-xlsx.py out.xlsx --from live.xlsx --on-hand list.json
+                                       # …and bring the register to a new bills-on-hand list
     python tools/build-bills-xlsx.py --relock out.xlsx           # after recalc
 
-A bill's life on the register, all in US$ until the last step:
+A bill's life on the register:
 
-    Received  = Advance + Realised
-    Balance   = Amount − Received
-    Balance ₹ = Balance × the US$ → ₹ rate on Summary
-    Status    = On hand | Advance received | Part realised      (open: on the Summary)
-              | Realised   (balance nil, or closed as Settled)
-              | Cancelled  (closed as Cancelled: kept for the record, counted nowhere)
+    Received   = Advance + Realised                                 US$
+    Balance    = Amount − Received                                  US$
+    Rate used  = the bill's own rate, or today's spot until it has one
+    Balance ₹  = Balance × Rate used
+    Status     = On hand | Advance received | Part realised      (open: on the Summary)
+               | Realised   (advance + realised covers the amount)
+               | Settled    (closed as Settled: finished with, whatever was typed)
+               | Cancelled  (closed as Cancelled: kept for the record, counted nowhere)
+
+Every bill carries its own exchange rate, marked Forward (booked) or Spot, so no
+rupee total is ever a dollar total times one rate: each is a sum over bills.
+Item and buyer are independent — any buyer can take any product — so each has
+its own list and its own table on the Summary.
 
 A bill is never deleted to close it — it is realised, settled or cancelled, so
 the register keeps its whole history. Clearing a row is for a line typed in
-error.
+error. A list given with --on-hand closes the open bills it leaves out (as
+Settled, with a note saying so) rather than removing them.
 """
-import sys, os, re, datetime
+import sys, os, re, json, datetime
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side, Protection
 from openpyxl.workbook.protection import WorkbookProtection
@@ -34,12 +44,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOGO = os.path.join(ROOT, 'stock-statement', 'assets', 'pei-mark.png')
 SEED = os.path.join(ROOT, 'bills', 'index.html')
 
+OPTS = ('--from', '--password', '--relock', '--on-hand')
 args = [a for i, a in enumerate(sys.argv[1:], start=1)
-        if not a.startswith('--') and not sys.argv[i - 1] in ('--from', '--password', '--relock')]
+        if not a.startswith('--') and sys.argv[i - 1] not in OPTS]
+opt = lambda k, d=None: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
 OUT = args[0] if args else 'PEI-Bills-Register.xlsx'
-SRC = sys.argv[sys.argv.index('--from') + 1] if '--from' in sys.argv else None
-PASSWORD = (sys.argv[sys.argv.index('--password') + 1]
-            if '--password' in sys.argv else 'PEI2026')
+SRC, ON_HAND = opt('--from'), opt('--on-hand')
+PASSWORD = opt('--password', 'PEI2026')
 UNLOCK = Protection(locked=False)
 
 B0 = 7                  # first bill row on Bills
@@ -47,20 +58,42 @@ BILL_ROWS = 1000        # bills the register holds, open and closed
 B1 = B0 + BILL_ROWS - 1
 L0, LIST_ROWS = 5, 100  # Lists: first row, rows per list
 L1 = L0 + LIST_ROWS - 1
-BUYER_SLOTS = 12        # buyers the Summary names; the rest fold into "Other buyers"
-ADV_SLOTS = 4           # advances the Summary lists
+LIST_COLS = {'Item': 1, 'Buyer': 3, 'Bank': 5}      # kept apart: a row ties nothing together
+BUYER_SLOTS = 11        # buyers the Summary names; the rest fold into "Other buyers"
+ITEM_SLOTS = 5          # items the Summary names
+ADV_SLOTS = 6           # advances the Summary lists
 LIST_SLOTS = 32         # open bills the Summary lists; more triggers a note
-TYPED = 11              # Bills columns A..K are typed; L onwards are calculated
+
+# Bills columns, left to right: (key, heading, width). Typed, worked out, helpers.
+TYPED_COLS = [('inv', 'Invoice no', 17), ('date', 'Invoice date', 11), ('item', 'Item', 12),
+              ('buyer', 'Buyer', 18), ('bank', 'Bank', 14), ('amt', 'Amount (US$)', 13),
+              ('rtype', 'Forward / Spot', 10), ('rate', 'Exchange rate (₹/US$)', 13),
+              ('adv', 'Advance received (US$)', 13), ('advd', 'Advance date', 11),
+              ('real', 'Realised (US$)', 13), ('reald', 'Realised date', 11),
+              ('close', 'Close as', 11), ('note', 'Note', 26)]
+CALC_COLS = [('used', 'Rate used', 10), ('val', 'Bill value (₹)', 17), ('rec', 'Received (US$)', 13),
+             ('bal', 'Balance (US$)', 14), ('balr', 'Balance (₹)', 17), ('st', 'Status', 17),
+             ('days', 'Days out', 7), ('age', 'Age', 15)]
+HELP_COLS = [('lk', 'List key'), ('bk', 'Buyer key'), ('ik', 'Item key'), ('ob', 'Open US$'),
+             ('obr', 'Open ₹'), ('br', 'Buyer rank'), ('ir', 'Item rank'), ('op', 'Open'),
+             ('ak', 'Advance key'), ('advr', 'Advance ₹'), ('rg', 'Rate group'), ('rl', 'Rate label'), ('ov', 'Over-received'),
+             ('ms', 'Missing data'), ('dp', 'Duplicate inv.'), ('rx', 'Rate incomplete')]
+TYPED = len(TYPED_COLS)                              # typed columns come first
+SHOWN = TYPED + len(CALC_COLS)
+KEYS = [k for k, *_ in TYPED_COLS + CALC_COLS + HELP_COLS]
+C = {k: get_column_letter(i) for i, k in enumerate(KEYS, start=1)}      # key → column letter
+N = {k: i for i, k in enumerate(KEYS, start=1)}                          # key → column number
 
 # ---------------------------------------------------------------- relock
-# LibreOffice's recalculation drops the workbook-structure lock, the
-# column-level unlocking that keeps typing open below the pre-ruled rows, and
-# the full extent of data validation. Re-saving through openpyxl would strip
-# the cached values again, so this patches the XML in place.
+# A recalculation that saves through LibreOffice drops the workbook-structure
+# lock, the column-level unlocking that keeps typing open below the pre-ruled
+# rows, and the full extent of data validation. Re-saving through openpyxl would
+# strip the cached values again, so this patches the XML in place. Run it after
+# every recalc: it also gives the share bars their solid form.
 if '--relock' in sys.argv:
     import zipfile, shutil, tempfile
     from openpyxl.utils.protection import hash_password
-    RELOCK = {'Bills': (TYPED, B0, B1), 'Lists': (2, L0, L1)}
+    RELOCK = {'Bills': (set(range(1, TYPED + 1)), B0, B1), 'Lists': (set(LIST_COLS.values()), L0, L1)}
     target = sys.argv[sys.argv.index('--relock') + 1]
     zin = zipfile.ZipFile(target)
     items = [(i, zin.read(i.filename)) for i in zin.infolist()]
@@ -77,13 +110,15 @@ if '--relock' in sys.argv:
             if a in wbx:
                 wbx = wbx.replace(a, el + a, 1)
                 break
-    rid = dict(re.findall(r'Id="([^"]+)"[^>]*Target="([^"]+)"',
-                          blob['xl/_rels/workbook.xml.rels'].decode('utf-8')))
+    rid = {}                      # relationship id → sheet file, whatever order the attributes come in
+    for m in re.finditer(r'<Relationship\b[^>]*>', blob['xl/_rels/workbook.xml.rels'].decode('utf-8')):
+        a = dict(re.findall(r'(\w+)="([^"]*)"', m.group(0)))
+        rid[a.get('Id')] = a.get('Target', '').lstrip('/').removeprefix('xl/')
     targets = {}
     for m in re.finditer(r'<sheet\b[^>]*/>', wbx):
         a = dict(re.findall(r'(?:r:)?(\w+)="([^"]*)"', m.group(0)))
         if a.get('name') in RELOCK:
-            targets[a['name']] = 'xl/' + rid.get(a.get('id', ''), '').lstrip('/')
+            targets[a['name']] = 'xl/' + rid.get(a.get('id', ''), '')
     st_xml = blob['xl/styles.xml'].decode('utf-8')
     head, rest = st_xml.split('<cellXfs', 1)
     attrs, body_and_tail = rest.split('>', 1)
@@ -113,24 +148,32 @@ if '--relock' in sys.argv:
     for name, f in targets.items():
         if f not in blob:
             continue
-        limit, top, last = RELOCK[name]
+        open_cols, top, last = RELOCK[name]
         sx = blob[f].decode('utf-8')
 
-        def repoint(m, limit=limit):
+        def repoint(m, open_cols=open_cols):
             c = m.group(0)
             a = dict(re.findall(r'(\w+)="([^"]*)"', c))
             lo, hi = int(a.get('min', 0)), int(a.get('max', 0))
-            if lo > limit:
+            if not any(lo <= k <= hi for k in open_cols):
                 return c
             nid = len(xfs) + len(added)
             added.append(unlocked_copy(xfs[int(a.get('style', 0))]))
-            open_ = (re.sub(r'style="\d+"', f'style="{nid}"', c) if 'style=' in c
-                     else c[:-2] + f' style="{nid}"/>')
-            if hi <= limit:
-                return open_
-            # a range straddling the last typed column is split: typed part open, rest as was
-            return (re.sub(r'max="\d+"', f'max="{limit}"', open_) +
-                    re.sub(r'min="\d+"', f'min="{limit + 1}"', c))
+            # a range holding typed and locked columns is split at each change
+            out, k = [], lo
+            while k <= hi:
+                e, is_open = k, k in open_cols
+                while e < hi and ((e + 1) in open_cols) == is_open:
+                    e += 1
+                    if not is_open and e > max(open_cols):
+                        e = hi
+                part = re.sub(r'max="\d+"', f'max="{e}"', re.sub(r'min="\d+"', f'min="{k}"', c))
+                if is_open:
+                    part = (re.sub(r'style="\d+"', f'style="{nid}"', part) if 'style=' in part
+                            else part[:-2] + f' style="{nid}"/>')
+                out.append(part)
+                k = e + 1
+            return ''.join(out)
 
         sx = re.sub(r'<col\b[^>]*/>', repoint, sx)
 
@@ -142,13 +185,36 @@ if '--relock' in sys.argv:
             return 'sqref="' + ' '.join(parts) + '"'
         sx = re.sub(r'sqref="([^"]*)"', widen, sx)
         blob[f] = sx.encode('utf-8')
+    # Share bars: solid and full-width. The plain form Excel reads as a gradient
+    # from 10% to 90% of the cell, so each bar also gets the newer form beside it.
     for f in [k for k in blob if k.startswith('xl/worksheets/sheet') and k.endswith('.xml')]:
         sx = blob[f].decode('utf-8')
-        if 'dataBar' in sx:
-            sx = re.sub(r'(<x14:dataBar\b[^>]*?)gradient="(?:true|1)"', r'\1gradient="0"', sx)
-            sx = re.sub(r'(<(?:x14:)?dataBar\b[^>]*?)minLength="\d+"', r'\1minLength="0"', sx)
-            sx = re.sub(r'(<(?:x14:)?dataBar\b[^>]*?)maxLength="\d+"', r'\1maxLength="100"', sx)
-            blob[f] = sx.encode('utf-8')
+        if '<dataBar' not in sx:
+            continue
+        sx = re.sub(r'(<x14:dataBar\b[^>]*?)gradient="(?:true|1)"', r'\1gradient="0"', sx)
+        sx = re.sub(r'(<(?:x14:)?dataBar\b[^>]*?)minLength="\d+"', r'\1minLength="0"', sx)
+        sx = re.sub(r'(<(?:x14:)?dataBar\b[^>]*?)maxLength="\d+"', r'\1maxLength="100"', sx)
+        if '<x14:dataBar' not in sx:
+            X14 = 'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"'
+            bars = []
+
+            def solid(m):
+                gid = '{5A4D4664-9AE0-4175-88C4-%012X}' % (len(bars) + 1)
+                col = re.search(r'<color rgb="(\w{8})"/>', m.group(0)).group(1)[2:]
+                bars.append(
+                    '<x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">'
+                    f'<x14:cfRule type="dataBar" id="{gid}"><x14:dataBar minLength="0" maxLength="100" gradient="0" '
+                    'axisPosition="none"><x14:cfvo type="num"><xm:f>0</xm:f></x14:cfvo><x14:cfvo type="max"/>'
+                    f'<x14:negativeFillColor rgb="FF{col}"/></x14:dataBar></x14:cfRule>'
+                    f'<xm:sqref>{m.group(1)}</xm:sqref></x14:conditionalFormatting>')
+                return m.group(0).replace('</dataBar>', '</dataBar><extLst><ext uri="{B025F937-C7B1-47D3-B67F-'
+                                          f'A62EFF666E3E}}" {X14}><x14:id>{gid}</x14:id></ext></extLst>')
+            sx = re.sub(r'<conditionalFormatting sqref="([^"]*)"><cfRule type="dataBar"[^>]*><dataBar\b.*?</dataBar>',
+                        solid, sx)
+            sx = sx.replace('</worksheet>', '<extLst><ext uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}" ' + X14 +
+                            '><x14:conditionalFormattings>' + ''.join(bars) +
+                            '</x14:conditionalFormattings></ext></extLst></worksheet>')
+        blob[f] = sx.encode('utf-8')
     if added:
         body += ''.join(added)
         attrs = re.sub(r'count="\d+"', f'count="{len(xfs) + len(added)}"', attrs)
@@ -166,8 +232,7 @@ if '--relock' in sys.argv:
     sys.exit(0)
 
 # ---------------------------------------------------------------- data
-# Bills: [invoice, invoice date, item, buyer, amount, advance, advance date,
-#         realised, realised date, close as, note]
+# A bill is a dict keyed as TYPED_COLS.
 def seed_from_page():
     html = open(SEED, encoding='utf-8').read()
     m = re.search(r'var DATA = \[(.*?)\n\s*\];', html, re.S)
@@ -175,30 +240,72 @@ def seed_from_page():
         sys.exit(f'DATA list not found in {SEED}')
     q = r"'((?:[^'\\]|\\.)*)'"
     rows = re.findall(rf"\[\s*{q}\s*,\s*{q}\s*,\s*{q}\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*{q}\s*\]", m.group(1))
-    out = []
-    for inv, item, buyer, amt, adv, note in rows:
-        adv = float(adv)
-        out.append([inv, None, item, buyer or None, float(amt), adv or None, None,
-                    None, None, None, note or None])
-    return out
+    return [dict(inv=i, item=t, buyer=b or None, amt=float(a), adv=float(v) or None, note=n or None)
+            for i, t, b, a, v, n in rows]
 
 BILLS = seed_from_page()
-ITEMS = ['Tuna', 'Mackerel', 'Shrimp', 'Squid', 'Cuttlefish']
-BUYERS = sorted({b[3] for b in BILLS if b[3] and b[3] != 'part'})
+LISTS = {'Item': ['Tuna', 'Mackerel', 'Shrimp', 'HOSO', 'Squid', 'Cuttlefish'],
+         'Buyer': [b['buyer'] for b in BILLS if b.get('buyer') and b['buyer'] != 'part'],
+         'Bank': ['Federal Bank']}
+SPOT = 90
+LOADED = 'The 23 bills on the list dated 30/09/26, with the three advances (invoices 47, 52 and 53).'
 
 if SRC:
     src = load_workbook(SRC)
     s = src['Bills']
+    # by heading, so a register from an earlier layout reads in as it stands
+    heads = {str(s.cell(row=6, column=c).value or '').strip(): c for c in range(1, s.max_column + 1)}
     BILLS = []
     for r in range(B0, B1 + 1):
-        row = [s.cell(row=r, column=c).value for c in range(1, TYPED + 1)]
-        if any(v not in (None, '') for v in row):
+        row = {k: s.cell(row=r, column=heads[h]).value for k, h, _ in TYPED_COLS if h in heads}
+        if any(v not in (None, '') for v in row.values()):
             BILLS.append(row)
-    if 'Lists' in src.sheetnames:
-        ls = src['Lists']
-        ITEMS = [ls.cell(row=r, column=1).value for r in range(L0, L1 + 1) if ls.cell(row=r, column=1).value]
-        BUYERS = [ls.cell(row=r, column=2).value for r in range(L0, L1 + 1) if ls.cell(row=r, column=2).value]
-    print(f'read {SRC}: {len(BILLS)} bills, {len(ITEMS)} items, {len(BUYERS)} buyers')
+    ls = src['Lists']
+    lheads = {str(ls.cell(row=4, column=c).value or '').strip(): c for c in range(1, ls.max_column + 1)}
+    for name in LIST_COLS:
+        if name in lheads:
+            got = [ls.cell(row=r, column=lheads[name]).value for r in range(L0, L1 + 1)]
+            LISTS[name] = [v for v in got if v not in (None, '')] + (LISTS[name] if name == 'Item' else [])
+    ref = src.defined_names['FX'].attr_text.replace('$', '').split('!')
+    SPOT = src[ref[0]][ref[1]].value
+    LOADED = None
+
+key = lambda v: re.sub(r'\s+', '', str(v or '')).upper()
+closed_off, added_on, updated = [], [], []
+if ON_HAND:
+    L = json.load(open(ON_HAND, encoding='utf-8'))
+    byinv = {key(b['inv']): b for b in BILLS if b.get('inv')}
+    listed = {key(b[0]) for b in L['bills']}
+    for b in BILLS:
+        n = lambda k: b.get(k) or 0
+        is_open = not b.get('close') and (b.get('amt') is None or n('amt') - n('adv') - n('real') > 0.005)
+        if is_open and key(b.get('inv')) not in listed:
+            b['close'] = 'Settled'
+            b['note'] = ' · '.join(x for x in (b.get('note'), f"Off list {L['date'][:6]}{L['date'][-2:]}") if x)
+            closed_off.append(b)
+    for inv, item, buyer, amt, note in L['bills']:
+        b = byinv.get(key(inv))
+        (updated if b else added_on).append(inv)
+        if b is None:
+            b = dict(inv=inv)
+            BILLS.append(b)
+        b.update(item=item, buyer=buyer, amt=amt, bank=L.get('bank') or b.get('bank'))
+        if note:
+            b['note'] = note
+        LISTS['Item'].append(item)
+        LISTS['Buyer'].append(buyer)
+    if L.get('bank'):
+        LISTS['Bank'].append(L['bank'])
+    LOADED = (f"The {len(L['bills'])} bills on the list dated {L['date']}"
+              + (f" ({L['bank']})" if L.get('bank') else '') + '. '
+              + (f'{len(closed_off)} earlier bills not on it are closed as Settled, not deleted.' if closed_off else ''))
+
+# Each list holds a name once, whatever the source held
+for name, vals in LISTS.items():
+    seen = {}
+    for v in vals:
+        seen.setdefault(' '.join(str(v).split()).upper(), ' '.join(str(v).split()))
+    LISTS[name] = sorted(seen.values(), key=str.upper) if name == 'Buyer' else list(seen.values())
 if len(BILLS) > BILL_ROWS:
     sys.exit(f'{len(BILLS)} bills will not fit in {BILL_ROWS} rows')
 
@@ -208,6 +315,7 @@ DEEP, BAND, WASH, LINE_C = '065E7A', 'E7F3F9', 'F2F8FB', 'CBDFE8'
 INK, MUTED, BRAND_C, RED, GREEN = '0B2C3A', '5E7C8B', '00A2D3', 'B3261E', '1B7A43'
 BLUE_IN, YELLOW, GREY, PINK = '0000FF', 'FFFF00', 'D9D9D9', 'F9D7D5'
 thin = Side(style='thin', color=LINE_C)
+heavy = Side(style='medium', color=DEEP)
 box = Border(left=thin, right=thin, top=thin, bottom=thin)
 
 N0 = r'#,##0'
@@ -216,6 +324,7 @@ N2D = r'#,##0.00;-#,##0.00;"–"'          # zero shows as a dash
 INR = r'[>=10000000]"₹" ##\,##\,##\,##0.00;[>=100000]"₹" ##\,##\,##0.00;"₹" #,##0.00'
 INR0 = r'[>=10000000]"₹" ##\,##\,##\,##0;[>=100000]"₹" ##\,##\,##0;"₹" #,##0'
 USD0 = r'"$" #,##0'
+RATE = r'0.00##'                          # forwards are booked to four places
 PCT = r'0.0%'
 DATE_F = 'DD/MM/YYYY'
 DATE_S = 'DD/MM/YY'
@@ -229,30 +338,32 @@ def font(size=9, **k):
 def fill(c):
     return PatternFill('solid', fgColor=c)
 
-def head_row(ws, row, cols, align_from=3, height=30, start=1):
-    for i, t in enumerate(cols, start=start):
-        c = ws.cell(row=row, column=i, value=t)
-        c.font = font(8, bold=True, color='FFFFFF')
-        c.fill = fill(DEEP)
-        c.alignment = Alignment(horizontal='right' if i >= align_from else 'left',
-                                vertical='bottom', wrap_text=True)
-        c.border = box
-    ws.row_dimensions[row].height = height
-
 def title(ws, sub):
     ws['A1'] = 'PREMIER EXPORTS INTERNATIONAL'
     ws['A1'].font = font(14, bold=True, color=DEEP)
     ws['A2'] = sub
     ws['A2'].font = font(10, bold=True, color=MUTED)
 
-R = lambda c: f'Bills!${c}${B0}:${c}${B1}'         # a whole Bills column, absolute
-RNG = lambda c: f'Bills!${c}$1:${c}${B1}'           # same, indexed by sheet row
+R = lambda k: f'Bills!${C[k]}${B0}:${C[k]}${B1}'      # a whole Bills column, absolute
+RNG = lambda k: f'Bills!${C[k]}$1:${C[k]}${B1}'        # same, indexed by sheet row
+
+OPEN_N = f'COUNT({R("lk")})'
+REG_N = f'SUMPRODUCT(--(LEN({R("st")})>0))'
+BILLED = f'SUMIFS({R("amt")},{R("op")},1)'
+BILLED_R = f'SUMIFS({R("val")},{R("op")},1)'
+RECEIVED = f'SUMIFS({R("rec")},{R("op")},1)'
+BALANCE = f'SUM({R("ob")})'
+BALANCE_R = f'SUM({R("obr")})'
+UNVALUED = f'SUMPRODUCT(({R("op")}=1)*({R("used")}=""))'     # open bills with no rate at all: no average then
 
 # ================================================================ Summary
+# One grid of ten columns carries every table: the left-hand tables use A–E, the
+# right-hand ones F–J, and the list of bills all ten.
 su = wb.create_sheet('Summary')
-for col, w in zip('ABCDEFGH', (16, 9, 13, 16, 12, 14, 13, 15)):
+LASTC = 10
+for col, w in zip('ABCDEFGHIJ', (15, 9, 12, 15, 11.5, 14, 12.5, 12, 8.5, 15)):
     su.column_dimensions[col].width = w
-for col in 'JKL':                                   # helpers, outside the print area
+for col in 'LMNO':                                  # helpers, outside the print area
     su.column_dimensions[col].width = 6
     su.column_dimensions[col].hidden = True
 
@@ -267,12 +378,12 @@ su['B1'].alignment = Alignment(vertical='center')
 for i, t in enumerate(['AP X/453, NH-66 Highway, Chandiroor P.O.,',
                        'Aroor, Alappuzha, Kerala - 688 537, India',
                        'GSTIN 32AADFP3158P1ZZ']):
-    su.merge_cells(start_row=1 + i, start_column=5, end_row=1 + i, end_column=8)
-    c = su.cell(row=1 + i, column=5, value=t)
+    su.merge_cells(start_row=1 + i, start_column=7, end_row=1 + i, end_column=LASTC)
+    c = su.cell(row=1 + i, column=7, value=t)
     c.font = font(8, color=MUTED)
     c.alignment = Alignment(horizontal='right', vertical='bottom' if i == 0 else 'top')
 su.row_dimensions[4].height = 5
-for col in range(1, 9):
+for col in range(1, LASTC + 1):
     su.cell(row=4, column=col).border = Border(bottom=Side(style='medium', color=BRAND_C))
 
 su.row_dimensions[5].height = 22
@@ -284,51 +395,44 @@ su['A6'].font = font(8, bold=True, color=MUTED)
 for r, lab, val, fmt, dv in ((5, 'AS AT', '=TODAY()', DATE_F,
                               DataValidation(type='date', operator='between',
                                              formula1='DATE(2020,1,1)', formula2='DATE(2040,12,31)')),
-                             (6, 'US$ → ₹', 90, N2,
+                             (6, "TODAY'S SPOT  US$ → ₹", SPOT, RATE,
                               DataValidation(type='decimal', operator='between',
-                                             formula1='1', formula2='1000'))):
+                                             formula1='50', formula2='200'))):
+    su.merge_cells(start_row=r, start_column=7, end_row=r, end_column=9)
     k = su.cell(row=r, column=7, value=lab)
     k.font = font(8, bold=True, color=MUTED)
     k.alignment = Alignment(horizontal='right', vertical='center')
-    v = su.cell(row=r, column=8, value=val)
+    v = su.cell(row=r, column=LASTC, value=val)
     v.number_format = fmt
     v.font = font(11, bold=True, color=BLUE_IN)
     v.fill = fill(YELLOW)
     v.border = box
     v.alignment = Alignment(horizontal='right', vertical='center')
     v.protection = UNLOCK
-    dv.error = 'Enter a date' if r == 5 else 'Enter the rupee value of one US dollar'
+    dv.error = 'Enter a date' if r == 5 else 'Enter rupees per US dollar, e.g. 94.25'
     dv.showErrorMessage = True
     su.add_data_validation(dv)
-    dv.add(f'H{r}')
+    dv.add(f'J{r}')
 su.row_dimensions[6].height = 18
-wb.defined_names.add(DefinedName('AsAt', attr_text='Summary!$H$5'))
-wb.defined_names.add(DefinedName('FX', attr_text='Summary!$H$6'))
+wb.defined_names.add(DefinedName('AsAt', attr_text='Summary!$J$5'))
+wb.defined_names.add(DefinedName('FX', attr_text='Summary!$J$6'))
 
 def inr_short(expr):
-    """₹ in lakh or crore, as text — the tiles' second line."""
-    return (f'=IF(FX="","Exchange rate not set","₹ "&IF(ABS({expr})*FX>=1E7,'
-            f'TEXT({expr}*FX/1E7,"0.00")&" Cr",IF(ABS({expr})*FX>=1E5,'
-            f'TEXT({expr}*FX/1E5,"0.00")&" L",TEXT({expr}*FX,"#,##0"))))')
-
-OPEN_N = f'COUNT({R("R")})'
-REG_N = f'SUMPRODUCT(--(LEN({R("O")})>0))'
-BILLED = f'SUMIFS({R("E")},{R("V")},1)'
-RECEIVED = f'SUMIFS({R("L")},{R("V")},1)'
-BALANCE = f'SUM({R("T")})'
+    """₹ in lakh or crore, as text — the tiles' second line. expr is already in rupees."""
+    return (f'="₹ "&IF(ABS({expr})>=1E7,TEXT(({expr})/1E7,"0.00")&" Cr",IF(ABS({expr})>=1E5,'
+            f'TEXT(({expr})/1E5,"0.00")&" L",TEXT({expr},"#,##0")))')
 
 TK = 8
 su.row_dimensions[7].height = 6
-tiles = [('Bills on hand', f'={OPEN_N}', N0, f'="of "&{REG_N}&" on the register"'),
-         ('Billed', f'={BILLED}', USD0, inr_short(BILLED)),
-         ('Received against them', f'={RECEIVED}', USD0, inr_short(RECEIVED)),
-         ('Balance receivable', f'={BALANCE}', USD0, inr_short(BALANCE))]
-for i, (lab, f, fmt, sub) in enumerate(tiles):
-    c0, c1 = 1 + 2 * i, 2 + 2 * i
+tiles = [(1, 2, 'Bills on hand', f'={OPEN_N}', N0, f'="of "&{REG_N}&" on the register"'),
+         (3, 4, 'Billed', f'={BILLED}', USD0, inr_short(BILLED_R)),
+         (5, 7, 'Received against them', f'={RECEIVED}', USD0, inr_short(f'({BILLED_R}-{BALANCE_R})')),
+         (8, 10, 'Balance receivable', f'={BALANCE}', USD0, inr_short(BALANCE_R))]
+for i, (c0, c1, lab, f, fmt, sub) in enumerate(tiles):
     accent = i == 3
     for r in (TK, TK + 1, TK + 2):
         su.merge_cells(start_row=r, start_column=c0, end_row=r, end_column=c1)
-        for cc in (c0, c1):
+        for cc in range(c0, c1 + 1):
             su.cell(row=r, column=cc).fill = fill(DEEP if accent else WASH)
     k = su.cell(row=TK, column=c0, value=lab.upper())
     k.font = font(7, bold=True, color='CFE8F2' if accent else MUTED)
@@ -343,233 +447,268 @@ for i, (lab, f, fmt, sub) in enumerate(tiles):
     edge = Side(style='thin', color=DEEP if accent else LINE_C)
     gap = Side(style='thick', color='FFFFFF')       # white rule = gutter between tiles
     for r in (TK, TK + 1, TK + 2):
-        for cc in (c0, c1):
+        for cc in range(c0, c1 + 1):
             su.cell(row=r, column=cc).border = Border(
                 top=edge if r == TK else None, bottom=edge if r == TK + 2 else None,
-                left=(gap if cc == c0 and i else edge) if cc == c0 else None,
-                right=(gap if cc == c1 and i < 3 else edge) if cc == c1 else None)
+                left=(gap if i else edge) if cc == c0 else None,
+                right=(gap if i < 3 else edge) if cc == c1 else None)
 su.row_dimensions[TK].height = 15
 su.row_dimensions[TK + 1].height = 22
 su.row_dimensions[TK + 2].height = 15
 
 REGL = TK + 3
-su.merge_cells(start_row=REGL, start_column=1, end_row=REGL, end_column=8)
+su.merge_cells(start_row=REGL, start_column=1, end_row=REGL, end_column=LASTC)
 su.cell(row=REGL, column=1, value=(
-    f'="Register: "&{REG_N}&" bills · "&COUNTIF({R("O")},"Realised")&" realised (US$ "'
-    f'&TEXT(SUMIFS({R("E")},{R("O")},"Realised"),"#,##0")&") · "'
-    f'&COUNTIF({R("O")},"Cancelled")&" cancelled"')).font = font(8, color=MUTED)
+    f'="Register: "&{REG_N}&" bills · "&{OPEN_N}&" on hand · "&COUNTIF({R("st")},"Realised")&" realised · "'
+    f'&COUNTIF({R("st")},"Settled")&" settled · "&COUNTIF({R("st")},"Cancelled")&" cancelled"')
+).font = font(8, color=MUTED)
 su.row_dimensions[REGL].height = 16
 
-def section(ws, row, c0, c1, text):
-    ws.merge_cells(start_row=row, start_column=c0, end_row=row, end_column=c1)
-    c = ws.cell(row=row, column=c0, value=text.upper())
+def section(row, c0, c1, text):
+    su.merge_cells(start_row=row, start_column=c0, end_row=row, end_column=c1)
+    c = su.cell(row=row, column=c0, value=text.upper())
     c.font = font(8, bold=True, color=DEEP)
-    c.alignment = Alignment(vertical='center', indent=0)
+    c.alignment = Alignment(horizontal='left', indent=1 if c0 > 1 else 0, vertical='center')
     for col in range(c0, c1 + 1):
-        ws.cell(row=row, column=col).fill = fill(BAND)
-    ws.row_dimensions[row].height = 16
+        su.cell(row=row, column=col).fill = fill(BAND)
+    su.row_dimensions[row].height = 16
 
-def subhead(ws, row, c0, labels, right_from):
+def subhead(row, c0, labels, right_from, height=22):
     for i, t in enumerate(labels):
-        c = ws.cell(row=row, column=c0 + i, value=t)
+        c = su.cell(row=row, column=c0 + i, value=t)
         c.font = font(7, bold=True, color='FFFFFF')
         c.fill = fill(DEEP)
         c.alignment = Alignment(horizontal='right' if c0 + i >= right_from else 'left',
                                 vertical='bottom', wrap_text=True)
-    ws.row_dimensions[row].height = 22
+    su.row_dimensions[row].height = height
 
-def zebra(ws, rng, key_col, first):
-    ws.conditional_formatting.add(rng, FormulaRule(
+def zebra(rng, key_col, first):
+    su.conditional_formatting.add(rng, FormulaRule(
         formula=[f'AND(${key_col}{first}<>"",MOD(ROW(),2)=0)'], fill=fill(WASH)))
 
-# ---- balance by buyer (A–E) and ageing (F–H)
+def put(ref, f, fmt='General', total=False, **k):
+    c = su[ref]
+    c.value = f
+    c.number_format = fmt
+    c.font = font(9, bold=total, **k)
+    return c
+
+def total_line(row, cols):
+    for col in cols:
+        c = su[f'{col}{row}']
+        c.border = Border(top=heavy, bottom=thin)
+        c.font = font(9, bold=True)
+
+def ranked(top, slots, word, name_key, rank_key, helper):
+    """Bills, balance and share for each buyer (or item), largest first, with the rest folded."""
+    for k in range(slots):
+        r = top + k
+        su[f'{helper}{r}'] = f'=IFERROR(MATCH(LARGE({R(rank_key)},{k + 1}),{R(rank_key)},0),"")'
+        g = f'${helper}{r}=""'
+        put(f'A{r}', f'=IF({g},"",INDEX({R(name_key)},${helper}{r}))')
+        put(f'B{r}', f'=IF({g},"",COUNTIFS({R(name_key)},$A{r},{R("op")},1))', N0)
+        put(f'C{r}', f'=IF({g},"",SUMIFS({R("ob")},{R(name_key)},$A{r}))', N2)
+        put(f'D{r}', f'=IF({g},"",SUMIFS({R("obr")},{R(name_key)},$A{r}))', INR0)
+        put(f'E{r}', f'=IF(OR({g},{BALANCE}=0),"",$C{r}/{BALANCE})', PCT)
+        su.row_dimensions[r].height = 14
+    end = top + slots - 1
+    zebra(f'A{top}:E{end}', helper, top)
+    su.conditional_formatting.add(f'E{top}:E{end}', DataBarRule(
+        start_type='num', start_value=0, end_type='max', color='A9D3E3', showValue=True))
+    o, t = end + 1, end + 2
+    n = f'MAX(0,COUNT({R(rank_key)})-{slots})'
+    muted = dict(italic=True, color=MUTED)
+    put(f'A{o}', f'=IF({n}>0,"Other {word} ("&{n}&")","")', **muted)
+    put(f'B{o}', f'=IF({n}>0,{OPEN_N}-SUM(B{top}:B{end}),"")', N0, **muted)
+    put(f'C{o}', f'=IF({n}>0,{BALANCE}-SUM(C{top}:C{end}),"")', N2, **muted)
+    put(f'D{o}', f'=IF({n}>0,{BALANCE_R}-SUM(D{top}:D{end}),"")', INR0, **muted)
+    put(f'E{o}', f'=IF(OR({n}=0,{BALANCE}=0),"",C{o}/{BALANCE})', PCT, **muted)
+    put(f'A{t}', 'TOTAL')
+    put(f'B{t}', f'={OPEN_N}', N0)
+    put(f'C{t}', f'={BALANCE}', N2)
+    put(f'D{t}', f'={BALANCE_R}', INR0)
+    put(f'E{t}', f'=IF(C{t}=0,"",1)', PCT)
+    total_line(t, 'ABCDE')
+    for row in (o, t):
+        su.row_dimensions[row].height = 14
+    return t
+
+# ---- balance by buyer (A–E); exchange rates, then ageing, beside it (F–J)
 S1 = REGL + 2
 su.row_dimensions[S1 - 1].height = 6
-section(su, S1, 1, 5, 'Balance by buyer — US$')
-section(su, S1, 6, 8, 'Ageing of balance')
-subhead(su, S1 + 1, 1, ['Buyer', 'Bills', 'Balance (US$)', 'Balance (₹)', 'Share'], 2)
-subhead(su, S1 + 1, 6, ['Days outstanding', 'Bills', 'Balance (US$)'], 7)
+section(S1, 1, 5, 'Balance by buyer')
+section(S1, 6, LASTC, 'Exchange rates — booked forward and spot')
+subhead(S1 + 1, 1, ['Buyer', 'Bills', 'Balance (US$)', 'Balance (₹)', 'Share'], 2)
+subhead(S1 + 1, 6, ['Rate', 'Bills', 'Balance (US$)', '₹ per US$', 'Balance (₹)'], 7)
 bs0 = S1 + 2
-for k in range(BUYER_SLOTS):
-    r = bs0 + k
-    su[f'J{r}'] = f'=IFERROR(MATCH(LARGE({R("U")},{k + 1}),{R("U")},0),"")'
-    su[f'A{r}'] = f'=IF($J{r}="","",INDEX({R("S")},$J{r}))'
-    su[f'B{r}'] = f'=IF($J{r}="","",COUNTIFS({R("S")},$A{r},{R("V")},1))'
-    su[f'C{r}'] = f'=IF($J{r}="","",SUMIFS({R("T")},{R("S")},$A{r}))'
-    su[f'D{r}'] = f'=IF(OR($J{r}="",FX=""),"",$C{r}*FX)'
-    su[f'E{r}'] = f'=IF(OR($J{r}="",{BALANCE}=0),"",$C{r}/{BALANCE})'
-    for col, fmt in zip('ABCDE', ('General', N0, N2, INR0, PCT)):
-        su[f'{col}{r}'].number_format = fmt
-        su[f'{col}{r}'].font = font(9)
-    su.row_dimensions[r].height = 14
-bs1 = bs0 + BUYER_SLOTS - 1
-zebra(su, f'A{bs0}:E{bs1}', 'J', bs0)
-su.conditional_formatting.add(f'E{bs0}:E{bs1}', DataBarRule(
-    start_type='num', start_value=0, end_type='max', color='A9D3E3', showValue=True))
-bo = bs1 + 1                                     # buyers beyond the slots
-others = f'MAX(0,COUNT({R("U")})-{BUYER_SLOTS})'
-su[f'A{bo}'] = f'=IF({others}>0,"Other buyers ("&{others}&")","")'
-su[f'B{bo}'] = f'=IF({others}>0,{OPEN_N}-SUM(B{bs0}:B{bs1}),"")'
-su[f'C{bo}'] = f'=IF({others}>0,{BALANCE}-SUM(C{bs0}:C{bs1}),"")'
-su[f'D{bo}'] = f'=IF(OR(C{bo}="",FX=""),"",C{bo}*FX)'
-su[f'E{bo}'] = f'=IF(OR(C{bo}="",{BALANCE}=0),"",C{bo}/{BALANCE})'
-for col, fmt in zip('ABCDE', ('General', N0, N2, INR0, PCT)):
-    su[f'{col}{bo}'].number_format = fmt
-    su[f'{col}{bo}'].font = font(9, italic=True, color=MUTED)
-bt = bo + 1
-su[f'A{bt}'] = 'TOTAL'
-su[f'B{bt}'] = f'={OPEN_N}'
-su[f'C{bt}'] = f'={BALANCE}'
-su[f'D{bt}'] = f'=IF(FX="","",C{bt}*FX)'
-su[f'E{bt}'] = f'=IF(C{bt}=0,"",1)'
-for col, fmt in zip('ABCDE', ('General', N0, N2, INR0, PCT)):
-    c = su[f'{col}{bt}']
-    c.number_format = fmt
-    c.font = font(9, bold=True)
-    c.border = Border(top=Side(style='medium', color=DEEP), bottom=thin)
-    c.alignment = Alignment(horizontal='left' if col == 'A' else 'right')
+bt = ranked(bs0, BUYER_SLOTS, 'buyers', 'bk', 'br', 'L')
 
+RATES = ['Forward', 'Spot', 'Not set']
+for i, g in enumerate(RATES):
+    r = bs0 + i
+    quiet = dict(italic=True, color=MUTED) if g == 'Not set' else {}
+    put(f'F{r}', g, **quiet)
+    put(f'G{r}', f'=COUNTIFS({R("rg")},$F{r})', N0)
+    put(f'H{r}', f'=SUMIFS({R("ob")},{R("rg")},$F{r})', N2D)
+    put(f'I{r}', f'=IF(OR($H{r}=0,$J{r}=0),"",$J{r}/$H{r})', N2)
+    put(f'J{r}', f'=SUMIFS({R("obr")},{R("rg")},$F{r})', INR0)
+rt = bs0 + len(RATES)
+put(f'F{rt}', 'TOTAL')
+put(f'G{rt}', f'=SUM(G{bs0}:G{rt - 1})', N0)
+put(f'H{rt}', f'=SUM(H{bs0}:H{rt - 1})', N2)
+put(f'I{rt}', f'=IF(OR($H{rt}=0,{UNVALUED}>0),"",$J{rt}/$H{rt})', N2)
+put(f'J{rt}', f'=SUM(J{bs0}:J{rt - 1})', INR0)
+total_line(rt, 'FGHIJ')
+
+AS = rt + 2                                      # ageing
+section(AS, 6, LASTC, 'Ageing of balance')
+subhead(AS + 1, 6, ['Days outstanding', 'Bills', 'Balance (US$)', '', 'Balance (₹)'], 7)
+ag0 = AS + 2
 AGES = ['0–30 days', '31–60 days', '61–90 days', 'Over 90 days', 'No invoice date']
 for i, band in enumerate(AGES):
-    r = bs0 + i
-    su[f'F{r}'] = band
-    su[f'G{r}'] = f'=COUNTIFS({R("Q")},$F{r})'
-    su[f'H{r}'] = f'=SUMIFS({R("T")},{R("Q")},$F{r})'
-    su[f'F{r}'].font = font(9, italic=(band == 'No invoice date'),
-                           color=MUTED if band == 'No invoice date' else INK)
-    for col, fmt in (('G', N0), ('H', N2)):
-        su[f'{col}{r}'].number_format = fmt
-        su[f'{col}{r}'].font = font(9)
-    if i % 2:
-        for col in 'FGH':
-            su[f'{col}{r}'].fill = fill(WASH)
-at = bs0 + len(AGES)
-su[f'F{at}'] = 'TOTAL'
-su[f'G{at}'] = f'=SUM(G{bs0}:G{at - 1})'
-su[f'H{at}'] = f'=SUM(H{bs0}:H{at - 1})'
-for col, fmt in (('F', 'General'), ('G', N0), ('H', N2)):
-    c = su[f'{col}{at}']
-    c.number_format = fmt
-    c.font = font(9, bold=True)
-    c.border = Border(top=Side(style='medium', color=DEEP), bottom=thin)
-su.conditional_formatting.add(f'H{bs0 + 3}', FormulaRule(
-    formula=[f'H{bs0 + 3}>0'], font=Font(name=FONT, size=9, bold=True, color=RED)))
+    r = ag0 + i
+    quiet = dict(italic=True, color=MUTED) if band == 'No invoice date' else {}
+    put(f'F{r}', band, **quiet)
+    put(f'G{r}', f'=COUNTIFS({R("age")},$F{r})', N0)
+    put(f'H{r}', f'=SUMIFS({R("ob")},{R("age")},$F{r})', N2D)
+    put(f'J{r}', f'=SUMIFS({R("obr")},{R("age")},$F{r})', INR0)
+at = ag0 + len(AGES)
+put(f'F{at}', 'TOTAL')
+put(f'G{at}', f'=SUM(G{ag0}:G{at - 1})', N0)
+put(f'H{at}', f'=SUM(H{ag0}:H{at - 1})', N2)
+put(f'I{at}', None)
+put(f'J{at}', f'=SUM(J{ag0}:J{at - 1})', INR0)
+total_line(at, 'FGHIJ')
+for first, n in ((bs0, len(RATES)), (ag0, len(AGES))):
+    for i in range(1, n, 2):
+        for col in 'FGHIJ':
+            su[f'{col}{first + i}'].fill = fill(WASH)
+su.conditional_formatting.add(f'F{ag0 + 3}:J{ag0 + 3}', FormulaRule(
+    formula=[f'$G{ag0 + 3}>0'], font=Font(name=FONT, size=9, bold=True, color=RED)))
+if at != bt:
+    raise SystemExit(f'layout: ageing total row {at} should line up with buyer total {bt}')
 
-# ---- advances received (F–H), under the ageing
-A1 = at + 2
-section(su, A1, 6, 8, 'Advances received')
-subhead(su, A1 + 1, 6, ['Invoice', 'Buyer', 'Advance (US$)'], 8)
-as0 = A1 + 2
+# ---- balance by item (A–E) and advances received (F–J)
+S2 = bt + 2
+su.row_dimensions[S2 - 1].height = 6
+section(S2, 1, 5, 'Balance by item')
+section(S2, 6, LASTC, 'Advances received')
+subhead(S2 + 1, 1, ['Item', 'Bills', 'Balance (US$)', 'Balance (₹)', 'Share'], 2, height=14)
+subhead(S2 + 1, 6, ['Invoice', 'Buyer', 'US$', '₹ per US$', '₹'], 8, height=14)
+it0 = S2 + 2
+itt = ranked(it0, ITEM_SLOTS, 'items', 'ik', 'ir', 'M')
 for k in range(ADV_SLOTS):
-    r = as0 + k
-    su[f'K{r}'] = f'=IFERROR(SMALL({R("W")},{k + 1}),"")'
-    su[f'F{r}'] = f'=IF($K{r}="","",INDEX({RNG("A")},$K{r})&"")'
-    su[f'G{r}'] = f'=IF($K{r}="","",INDEX({RNG("S")},$K{r}))'
-    su[f'H{r}'] = f'=IF($K{r}="","",INDEX({RNG("F")},$K{r}))'
-    su[f'H{r}'].number_format = N2
-    for col in 'FGH':
-        su[f'{col}{r}'].font = font(9)
-zebra(su, f'F{as0}:H{as0 + ADV_SLOTS - 1}', 'K', as0)
-adt = as0 + ADV_SLOTS
-ADV_N = f'COUNT({R("W")})'
-su[f'F{adt}'] = f'=IF({ADV_N}=0,"None on open bills",{ADV_N}&IF({ADV_N}=1," bill"," bills")' \
-                f'&IF({ADV_N}>{ADV_SLOTS},", "&({ADV_N}-{ADV_SLOTS})&" not listed",""))'
-su[f'H{adt}'] = f'=SUMIFS({R("F")},{R("V")},1)'
-su[f'H{adt}'].number_format = N2
+    r = it0 + k
+    su[f'N{r}'] = f'=IFERROR(SMALL({R("ak")},{k + 1}),"")'
+    pick = lambda key, tail='': f'=IF($N{r}="","",INDEX({RNG(key)},$N{r}){tail})'
+    put(f'F{r}', pick('inv', '&""'))
+    put(f'G{r}', pick('bk'))
+    put(f'H{r}', pick('adv'), N2)
+    put(f'I{r}', pick('used'), RATE)
+    put(f'J{r}', f'=IF(OR($N{r}="",$I{r}=""),"",$H{r}*$I{r})', INR0)
+zebra(f'F{it0}:J{it0 + ADV_SLOTS - 1}', 'N', it0)
+adt = it0 + ADV_SLOTS
+ADV_N = f'COUNT({R("ak")})'
 su.merge_cells(f'F{adt}:G{adt}')
-for col in 'FGH':
-    c = su[f'{col}{adt}']
-    c.font = font(9, bold=True)
-    c.border = Border(top=Side(style='medium', color=DEEP), bottom=thin)
-if adt != bt:
-    raise SystemExit(f'layout: advances total row {adt} should line up with buyer total {bt}')
+put(f'F{adt}', f'=IF({ADV_N}=0,"None on open bills",{ADV_N}&IF({ADV_N}=1," bill"," bills")'
+               f'&IF({ADV_N}>{ADV_SLOTS},", "&({ADV_N}-{ADV_SLOTS})&" not listed",""))')
+put(f'H{adt}', f'=SUMIFS({R("adv")},{R("op")},1)', N2D)
+put(f'I{adt}', None)
+put(f'J{adt}', f'=SUMIFS({R("advr")},{R("op")},1)', INR0)
+total_line(adt, 'FGHIJ')
+if adt != itt:
+    raise SystemExit(f'layout: advances total row {adt} should line up with item total {itt}')
+
 gutter = Side(style='thick', color='FFFFFF')
-for r in range(S1, bt + 1):
+for r in [*range(S1, bt + 1), *range(S2, itt + 1)]:
     c = su.cell(row=r, column=6)
     b = c.border
     c.border = Border(left=gutter, right=b.right, top=b.top, bottom=b.bottom)
-    if r not in (S1, A1):
+    if r not in (S1, AS, S2):
         c.alignment = Alignment(horizontal='left', indent=1, vertical=c.alignment.vertical,
                                 wrap_text=c.alignment.wrap_text)
-for r in (A1, A1 + 1):              # these rows are buyer rows too — keep them buyer height
+for r in (AS, AS + 1):              # these rows are buyer rows too — keep them buyer height
     su.row_dimensions[r].height = 14
 
 # ---- warnings — say what is wrong and where, or nothing at all
-WR = bt + 1
-su.merge_cells(start_row=WR, start_column=1, end_row=WR, end_column=8)
+WR = itt + 1
+su.merge_cells(start_row=WR, start_column=1, end_row=WR, end_column=LASTC)
+flag = lambda k, text: f'IF(SUM({R(k)})>0,"Check Bills: "&SUM({R(k)})&" {text}. ","")'
 su.cell(row=WR, column=1, value=(
-    '=TRIM(IF(SUM(' + R('Z') + ')>0,"Check Bills: "&SUM(' + R('Z') + ')&" rows share an invoice no. ","")'
-    '&IF(SUM(' + R('Y') + ')>0,"Check Bills: "&SUM(' + R('Y') + ')&" bills lack an invoice no or amount. ","")'
-    '&IF(SUM(' + R('X') + ')>0,"Check Bills: "&SUM(' + R('X') + ')&" bills show more received than billed. ","")'
-    '&IF(FX="","Exchange rate not set — rupee figures are blank.",""))')
+    '=TRIM(' + flag('dp', 'rows share an invoice no')
+    + '&' + flag('ms', 'bills lack an invoice no or amount')
+    + '&' + flag('ov', 'bills show more received than billed')
+    + '&' + flag('rx', 'bills need both a rate and Forward or Spot')
+    + f'&IF(AND(FX="",{UNVALUED}>0),'
+      '"Today\'s spot is blank — bills without their own rate have no rupee value.",""))')
 ).font = font(8, bold=True, color=RED)
 su.row_dimensions[WR].height = 15
 
 # ---- the open bills, in register order
 LS = WR + 2
 su.row_dimensions[LS - 1].height = 6
-section(su, LS, 1, 8, 'Bills on hand')
-subhead(su, LS + 1, 1, ['Invoice no', 'Inv. date', 'Item', 'Buyer', 'Amount (US$)',
-                        'Received (US$)', 'Balance (US$)', 'Balance (₹)'], 5)
+section(LS, 1, LASTC, 'Bills on hand')
+subhead(LS + 1, 1, ['Invoice no', 'Inv. date', 'Item', 'Buyer', 'Amount (US$)', 'Received (US$)',
+                    'Balance (US$)', 'Forward / Spot', '₹ per US$', 'Balance (₹)'], 5)
+su.cell(row=LS + 1, column=8).alignment = Alignment(horizontal='left', indent=1, vertical='bottom', wrap_text=True)
 LT = LS + 2
 su.merge_cells(start_row=LT, start_column=1, end_row=LT, end_column=4)
 su[f'A{LT}'] = f'="TOTAL — "&{OPEN_N}&IF({OPEN_N}=1," BILL"," BILLS")&" ON HAND"'
 su[f'E{LT}'] = f'={BILLED}'
 su[f'F{LT}'] = f'={RECEIVED}'
 su[f'G{LT}'] = f'={BALANCE}'
-su[f'H{LT}'] = f'=IF(FX="","",G{LT}*FX)'
-for col, fmt in zip('ABCDEFGH', ('General',) * 4 + (N2, N2D, N2, INR0)):
+su[f'I{LT}'] = f'=IF(OR({BALANCE}=0,{UNVALUED}>0),"",{BALANCE_R}/{BALANCE})'
+su[f'J{LT}'] = f'={BALANCE_R}'
+su[f'H{LT}'] = 'Average'
+for col, fmt in zip('ABCDEFGHIJ', ('General',) * 4 + (N2, N2D, N2, 'General', N2, INR0)):
     c = su[f'{col}{LT}']
     c.number_format = fmt
     c.fill = fill(BAND)
     c.font = font(9, bold=True, color=DEEP)
-    c.border = Border(bottom=Side(style='medium', color=DEEP))
-    c.alignment = Alignment(horizontal='left' if col == 'A' else 'right', vertical='center')
+    c.border = Border(bottom=heavy)
+    c.alignment = (Alignment(horizontal='left', indent=1 if col == 'H' else 0, vertical='center')
+                   if col in 'AH' else Alignment(horizontal='right', vertical='center'))
 su.row_dimensions[LT].height = 18
 ls0 = LT + 1
-
-def idx(col, r, guard=True):
-    inner = f'INDEX({RNG(col)},$L{r})'
-    if guard:       # INDEX on an empty cell yields 0, not blank
-        return f'=IF($L{r}="","",IF({inner}="","",{inner}))'
-    return f'=IF($L{r}="","",{inner})'
-
 for k in range(LIST_SLOTS):
     r = ls0 + k
-    su[f'L{r}'] = f'=IFERROR(SMALL({R("R")},{k + 1}),"")'
-    for col, sc, fmt, g in (('A', 'A', 'General', True), ('B', 'B', DATE_S, True),
-                            ('C', 'C', 'General', True), ('D', 'D', 'General', True),
-                            ('E', 'E', N2, True), ('F', 'L', N2D, False),
-                            ('G', 'M', N2, False), ('H', 'N', INR0, False)):
-        c = su[f'{col}{r}']
-        c.value = idx(sc, r, g)
-        c.number_format = fmt
-        c.font = font(9)
-        if col == 'B':
-            c.alignment = Alignment(horizontal='left')
+    su[f'O{r}'] = f'=IFERROR(SMALL({R("lk")},{k + 1}),"")'
+    for col, key_, fmt in (('A', 'inv', 'General'), ('B', 'date', DATE_S), ('C', 'item', 'General'),
+                           ('D', 'buyer', 'General'), ('E', 'amt', N2), ('F', 'rec', N2D), ('G', 'bal', N2),
+                           ('H', 'rl', 'General'), ('I', 'used', RATE), ('J', 'balr', INR0)):
+        inner = f'INDEX({RNG(key_)},$O{r})'         # INDEX on an empty cell yields 0, not blank
+        c = put(f'{col}{r}', f'=IF($O{r}="","",IF({inner}="","",{inner}))', fmt)
+        if col in 'BH':
+            c.alignment = Alignment(horizontal='left', indent=1 if col == 'H' else 0)
     su.row_dimensions[r].height = 13
 ls1 = ls0 + LIST_SLOTS - 1
-zebra(su, f'A{ls0}:H{ls1}', 'L', ls0)
-su.conditional_formatting.add(f'A{ls0}:H{ls1}', FormulaRule(
-    formula=[f'AND($L{ls0}<>"",INDEX({RNG("P")},$L{ls0})<>"",INDEX({RNG("P")},$L{ls0})>90)'],
-    font=Font(name=FONT, size=9, color=RED)))
+def banded(ref, cond, **k):         # a state in a banded and a plain form: one rule settles each cell
+    even = 'MOD(ROW(),2)=0'
+    su.conditional_formatting.add(ref, FormulaRule(formula=[f'AND({cond},{even})'], fill=fill(WASH), stopIfTrue=True, **k))
+    su.conditional_formatting.add(ref, FormulaRule(formula=[cond], stopIfTrue=True, **k))
+late = f'INDEX({RNG("days")},$O{ls0})'
+banded(f'A{ls0}:G{ls1}', f'AND($O{ls0}<>"",{late}<>"",{late}>90)', font=Font(name=FONT, size=9, color=RED))
+banded(f'H{ls0}:J{ls1}', f'OR($H{ls0}="Not set",RIGHT($H{ls0},5)="today")',      # valued at today's spot
+       font=Font(name=FONT, size=9, italic=True, color=MUTED))
+zebra(f'A{ls0}:J{ls1}', 'O', ls0)
 ov = ls1 + 1
-su.merge_cells(start_row=ov, start_column=1, end_row=ov, end_column=8)
+su.merge_cells(start_row=ov, start_column=1, end_row=ov, end_column=LASTC)
 su[f'A{ov}'] = (f'=IF({OPEN_N}>{LIST_SLOTS},"Note: "&({OPEN_N}-{LIST_SLOTS})&" more bills on hand are '
                 f'not listed here — they are in the totals and on the Bills sheet.","")')
 su[f'A{ov}'].font = font(8, bold=True, color=RED)
 fn = ov + 1
-su.merge_cells(start_row=fn, start_column=1, end_row=fn, end_column=8)
-su[f'A{fn}'] = (f'="Balance = amount − advance − realised. A bill leaves this page once realised or cancelled; '
-                f'every bill stays on the Bills sheet. Red: over 90 days. Rupees at ₹ "&IF(FX="","—",TEXT(FX,"0.00"))'
-                f'&" per US$, as at "&TEXT(AsAt,"dd/mm/yyyy")&"."')
+su.merge_cells(start_row=fn, start_column=1, end_row=fn, end_column=LASTC)
+su[f'A{fn}'] = (f'="Balance = amount − advance − realised. Each bill is valued at its own rate; a bill without one '
+                f'(shown in grey italics) is at today\'s spot, ₹ "&IF(FX="","—",TEXT(FX,"0.00"))&". A bill leaves this '
+                f'page once realised, settled or cancelled; every bill stays on the Bills sheet. Red: over 90 days. '
+                f'As at "&TEXT(AsAt,"dd/mm/yyyy")&"."')
 su[f'A{fn}'].font = font(7, italic=True, color=MUTED)
 su[f'A{fn}'].alignment = Alignment(wrap_text=True, vertical='top')
 su.row_dimensions[fn].height = 22
-for col in range(1, 9):
+for col in range(1, LASTC + 1):
     su.cell(row=fn, column=col).border = Border(top=thin)
 
-su.print_area = f'A1:H{fn}'
+su.print_area = f'A1:J{fn}'
 su.page_setup.orientation = 'portrait'
 su.page_setup.paperSize = su.PAPERSIZE_A4
 su.page_setup.fitToWidth = 1
@@ -582,148 +721,150 @@ su.print_options.horizontalCentered = True
 # ================================================================ Bills
 bi = wb.create_sheet('Bills')
 title(bi, 'BILLS REGISTER — ONE ROW PER EXPORT BILL, OPEN OR CLOSED')
-bi['A3'] = (f'="As at "&TEXT(AsAt,"dd/mm/yyyy")&"   ·   US$ → ₹ "&IF(FX="","not set",TEXT(FX,"0.00"))'
-            f'&"   ·   On hand: "&{OPEN_N}&" bills, US$ "&TEXT({BALANCE},"#,##0.00")&"   (set the date and rate on Summary)"')
+bi['A3'] = (f'="As at "&TEXT(AsAt,"dd/mm/yyyy")&"   ·   Today\'s spot ₹ "&IF(FX="","not set",TEXT(FX,"0.00"))'
+            f'&"   ·   On hand: "&{OPEN_N}&" bills, US$ "&TEXT({BALANCE},"#,##0.00")&"   (set the date and spot on Summary)"')
 bi['A3'].font = font(9, bold=True, color=DEEP)
-bi['A4'] = ('Type in the white columns (blue text). Received, balance, status and age are worked out. '
-            'Close a bill by realising it, or with Close as: Settled / Cancelled — do not clear it.')
+bi['A4'] = ('Type in the white columns (blue text). Each bill has its own rate: choose Forward or Spot and type the '
+            'rate. Left blank, the bill is valued at today\'s spot. Any buyer can go with any item.')
 bi['A4'].font = font(9, italic=True, color=MUTED)
 bi.merge_cells(start_row=5, start_column=1, end_row=5, end_column=TYPED)
 bi['A5'] = 'TYPE HERE'
-bi.merge_cells(start_row=5, start_column=TYPED + 1, end_row=5, end_column=17)
+bi.merge_cells(start_row=5, start_column=TYPED + 1, end_row=5, end_column=SHOWN)
 bi.cell(row=5, column=TYPED + 1, value='WORKED OUT — LOCKED')
-for col in range(1, 18):
+for col in range(1, SHOWN + 1):
     c = bi.cell(row=5, column=col)
     c.fill = fill(BAND if col <= TYPED else GREY)
     c.font = font(8, bold=True, color=DEEP if col <= TYPED else MUTED)
     c.alignment = Alignment(horizontal='center')
-HEAD = ['Invoice no', 'Invoice date', 'Item', 'Buyer', 'Amount (US$)', 'Advance received (US$)',
-        'Advance date', 'Realised (US$)', 'Realised date', 'Close as', 'Note',
-        'Received (US$)', 'Balance (US$)', 'Balance (₹)', 'Status', 'Days out', 'Age']
-HELP = ['List key', 'Buyer key', 'Open balance', 'Buyer rank', 'Open', 'Advance key',
-        'Over-received', 'Missing data', 'Duplicate inv.']
-head_row(bi, 6, HEAD + HELP, align_from=5, height=30)
-TEXT_COLS = (3, 4, 10, 11, 15, 17)          # item, buyer, close as, note, status, age
-for i in range(1, 18):
-    left = i == 1 or i in TEXT_COLS
-    bi.cell(row=6, column=i).alignment = Alignment(horizontal='left' if left else 'right',
-                                                   indent=1 if i in TEXT_COLS else 0,
-                                                   vertical='bottom', wrap_text=True)
-for i, w in enumerate((17, 11, 12, 18, 13, 13, 11, 13, 11, 11, 20,
-                       13, 14, 17, 16, 7, 14), start=1):
-    bi.column_dimensions[get_column_letter(i)].width = w
-for i in range(18, 18 + len(HELP)):
-    bi.column_dimensions[get_column_letter(i)].width = 9
-    bi.column_dimensions[get_column_letter(i)].hidden = True
-for i in range(1, TYPED + 1):     # typing stays open below the pre-ruled rows too
-    bi.column_dimensions[get_column_letter(i)].protection = UNLOCK
+TEXT_KEYS = ('item', 'buyer', 'bank', 'rtype', 'close', 'note', 'st', 'age')
+heads = [h for _, h, _ in TYPED_COLS + CALC_COLS] + [h for _, h in HELP_COLS]
+for i, (k, h) in enumerate(zip(KEYS, heads), start=1):
+    c = bi.cell(row=6, column=i, value=h)
+    c.font = font(8, bold=True, color='FFFFFF')
+    c.fill = fill(DEEP)
+    c.border = box
+    left = k == 'inv' or k in TEXT_KEYS
+    c.alignment = Alignment(horizontal='left' if left else 'right', indent=1 if k in TEXT_KEYS else 0,
+                            vertical='bottom', wrap_text=True)
+bi.row_dimensions[6].height = 36
+for k, _, w in TYPED_COLS + CALC_COLS:
+    bi.column_dimensions[C[k]].width = w
+for k, _ in HELP_COLS:
+    bi.column_dimensions[C[k]].width = 9
+    bi.column_dimensions[C[k]].hidden = True
+for k, *_ in TYPED_COLS:          # typing stays open below the pre-ruled rows too
+    bi.column_dimensions[C[k]].protection = UNLOCK
 
-def used(r):
-    return f'OR($A{r}<>"",$E{r}<>"")'
-
+FMT = {'date': DATE_F, 'advd': DATE_F, 'reald': DATE_F, 'amt': N2, 'adv': N2, 'real': N2, 'rate': RATE,
+       'used': RATE, 'val': INR, 'rec': N2D, 'bal': N2, 'balr': INR, 'days': N0}
 for i in range(BILL_ROWS):
     r = B0 + i
-    vals = BILLS[i] if i < len(BILLS) else [None] * TYPED
-    for col in range(1, TYPED + 1):
-        c = bi.cell(row=r, column=col, value=vals[col - 1])
+    x = {k: f'${C[k]}{r}' for k in KEYS}              # this row's cells
+    bill = BILLS[i] if i < len(BILLS) else {}
+    for k, *_ in TYPED_COLS:
+        c = bi.cell(row=r, column=N[k], value=bill.get(k) if bill.get(k) != '' else None)
         c.font = font(10, color=BLUE_IN)
         c.protection = UNLOCK
         c.border = box
-        if col in (2, 7, 9):
-            c.number_format = DATE_F
-        elif col in (5, 6, 8):
-            c.number_format = N2
-        elif col in TEXT_COLS:
+        c.number_format = FMT.get(k, 'General')
+        if k in TEXT_KEYS:
             c.alignment = Alignment(horizontal='left', indent=1)
-    u = used(r)
+    u = f'OR({x["inv"]}<>"",{x["amt"]}<>"")'
+    first = lambda key, rank: (          # this buyer's (item's) first open row carries its total
+        f'=IF({x["op"]}=1,IF(COUNTIFS(${C[key]}${B0}:{x[key]},{x[key]},${C["op"]}${B0}:{x["op"]},1)=1,'
+        f'SUMIFS(${C["ob"]}${B0}:${C["ob"]}${B1},${C[key]}${B0}:${C[key]}${B1},{x[key]})-ROW()/1E9,""),"")')
     calc = {
-        'L': f'=IF({u},N($F{r})+N($H{r}),"")',
-        'O': (f'=IF(NOT({u}),"",IF($J{r}="Cancelled","Cancelled",IF($E{r}="","Amount missing",'
-              f'IF(OR($J{r}="Settled",$E{r}-N($F{r})-N($H{r})<=0.005),"Realised",'
-              f'IF(N($H{r})>0,"Part realised",IF(N($F{r})>0,"Advance received","On hand"))))))'),
-        'M': (f'=IF(OR($O{r}="",$O{r}="Cancelled",$O{r}="Amount missing"),"",'
-              f'IF($O{r}="Realised",0,$E{r}-N($F{r})-N($H{r})))'),
-        'N': f'=IF(OR($M{r}="",FX=""),"",$M{r}*FX)',
-        'V': (f'=IF(OR($O{r}="On hand",$O{r}="Advance received",$O{r}="Part realised",'
-              f'$O{r}="Amount missing"),1,0)'),
-        'P': f'=IF(AND($V{r}=1,ISNUMBER($B{r})),AsAt-$B{r},"")',
-        'Q': (f'=IF($V{r}<>1,"",IF($P{r}="","No invoice date",IF($P{r}<=30,"0–30 days",'
-              f'IF($P{r}<=60,"31–60 days",IF($P{r}<=90,"61–90 days","Over 90 days")))))'),
-        'R': f'=IF($V{r}=1,ROW(),"")',
-        'S': f'=IF({u},IF(TRIM($D{r})="","Buyer not noted",TRIM($D{r})),"")',
-        'T': f'=IF(AND($V{r}=1,ISNUMBER($M{r})),$M{r},0)',
-        'U': (f'=IF($V{r}=1,IF(COUNTIFS($S${B0}:$S{r},$S{r},$V${B0}:$V{r},1)=1,'
-              f'SUMIFS($T${B0}:$T${B1},$S${B0}:$S${B1},$S{r})-ROW()/1E9,""),"")'),
-        'W': f'=IF(AND($V{r}=1,N($F{r})>0),ROW(),"")',
-        'X': f'=IF(AND({u},$O{r}<>"Cancelled",ISNUMBER($E{r}),N($F{r})+N($H{r})>$E{r}+0.005),1,0)',
-        'Y': f'=IF(AND({u},OR($A{r}="",$E{r}="")),1,0)',
-        'Z': f'=IF(AND($A{r}<>"",COUNTIF($A${B0}:$A${B1},$A{r})>1),1,0)',
+        'used': (f'=IF(OR(NOT({u}),{x["st"]}="Cancelled"),"",IF(N({x["rate"]})>0,{x["rate"]},'
+                 f'IF(AND({x["op"]}=1,FX<>""),FX,"")))'),
+        'val': f'=IF(OR({x["used"]}="",{x["amt"]}=""),"",{x["amt"]}*{x["used"]})',
+        'rec': f'=IF({u},N({x["adv"]})+N({x["real"]}),"")',
+        'bal': (f'=IF(OR({x["st"]}="",{x["st"]}="Cancelled",{x["st"]}="Amount missing"),"",'
+                f'IF(OR({x["st"]}="Realised",{x["st"]}="Settled"),0,{x["amt"]}-N({x["adv"]})-N({x["real"]})))'),
+        'balr': f'=IF(OR({x["bal"]}="",{x["used"]}=""),"",{x["bal"]}*{x["used"]})',
+        'st': (f'=IF(NOT({u}),"",IF({x["close"]}="Cancelled","Cancelled",IF({x["close"]}="Settled","Settled",'
+               f'IF({x["amt"]}="","Amount missing",IF({x["amt"]}-N({x["adv"]})-N({x["real"]})<=0.005,"Realised",'
+               f'IF(N({x["real"]})>0,"Part realised",IF(N({x["adv"]})>0,"Advance received","On hand")))))))'),
+        'days': f'=IF(AND({x["op"]}=1,ISNUMBER({x["date"]})),AsAt-{x["date"]},"")',
+        'age': (f'=IF({x["op"]}<>1,"",IF({x["days"]}="","No invoice date",IF({x["days"]}<=30,"0–30 days",'
+                f'IF({x["days"]}<=60,"31–60 days",IF({x["days"]}<=90,"61–90 days","Over 90 days")))))'),
+        'lk': f'=IF({x["op"]}=1,ROW(),"")',
+        'bk': f'=IF({u},IF(TRIM({x["buyer"]})="","Buyer not noted",TRIM({x["buyer"]})),"")',
+        'ik': f'=IF({u},IF(TRIM({x["item"]})="","Item not noted",TRIM({x["item"]})),"")',
+        'ob': f'=IF(AND({x["op"]}=1,ISNUMBER({x["bal"]})),{x["bal"]},0)',
+        'obr': f'=IF(AND({x["op"]}=1,ISNUMBER({x["balr"]})),{x["balr"]},0)',
+        'br': first('bk', 'br'),
+        'ir': first('ik', 'ir'),
+        'op': (f'=IF(OR({x["st"]}="On hand",{x["st"]}="Advance received",{x["st"]}="Part realised",'
+               f'{x["st"]}="Amount missing"),1,0)'),
+        'ak': f'=IF(AND({x["op"]}=1,N({x["adv"]})>0),ROW(),"")',
+        'advr': f'=IF(OR({x["ak"]}="",{x["used"]}=""),0,{x["adv"]}*{x["used"]})',
+        'rg': f'=IF({x["op"]}<>1,"",IF(OR({x["rtype"]}="Forward",{x["rtype"]}="Spot"),{x["rtype"]},"Not set"))',
+        # "…, today" and "Not set" are at today's spot; "Not chosen" has a rate but no kind
+        'rl': (f'=IF({x["op"]}<>1,"",IF({x["rg"]}="Not set",IF(N({x["rate"]})>0,"Not chosen","Not set"),'
+               f'{x["rg"]}&IF(N({x["rate"]})>0,"",", today")))'),
+        'ov': (f'=IF(AND({u},{x["st"]}<>"Cancelled",ISNUMBER({x["amt"]}),'
+               f'N({x["adv"]})+N({x["real"]})>{x["amt"]}+0.005),1,0)'),
+        'ms': f'=IF(AND({u},OR({x["inv"]}="",{x["amt"]}="")),1,0)',
+        'dp': f'=IF(AND({x["inv"]}<>"",COUNTIF(${C["inv"]}${B0}:${C["inv"]}${B1},{x["inv"]})>1),1,0)',
+        # a forward needs its rate, and a typed rate needs its kind; a spot bill may wait for its rate
+        'rx': (f'=IF(AND({x["op"]}=1,OR(AND({x["rtype"]}="Forward",N({x["rate"]})=0),'
+               f'AND({x["rtype"]}="",N({x["rate"]})>0))),1,0)'),
     }
-    for col, f in calc.items():
-        c = bi[f'{col}{r}']
-        c.value = f
-        c.font = font(10, bold=(col == 'M'))
-        if col <= 'Q':
+    for k, f in calc.items():
+        c = bi.cell(row=r, column=N[k], value=f)
+        if N[k] <= SHOWN:
+            c.font = font(10, bold=k in ('bal', 'balr'))
             c.fill = fill(WASH)
             c.border = box
+            c.number_format = FMT.get(k, 'General')
+            c.alignment = (Alignment(horizontal='left', indent=1) if k in TEXT_KEYS
+                           else Alignment(horizontal='right'))
         else:
             c.font = font(8, color=MUTED)
-    bi[f'L{r}'].number_format = N2D
-    bi[f'M{r}'].number_format = N2
-    bi[f'N{r}'].number_format = INR
-    bi[f'P{r}'].number_format = N0
-    bi[f'P{r}'].alignment = Alignment(horizontal='right')
-    bi[f'O{r}'].alignment = Alignment(horizontal='left', indent=1)
-    bi[f'Q{r}'].alignment = Alignment(horizontal='left', indent=1)
 
 # dropdowns and type checks
-def dv_add(ws, dv, ref):
+col_ref = lambda k: f'{C[k]}{B0}:{C[k]}{B1}'
+def dv_add(ws, refs, **k):
+    dv = DataValidation(allow_blank=True, showErrorMessage=True, **k)
     ws.add_data_validation(dv)
-    dv.add(ref)
-dv_item = DataValidation(type='list', formula1='=ItemList', allow_blank=True, errorStyle='warning',
-                         error='Not on the Lists sheet. Keep it anyway?', showErrorMessage=True)
-dv_buyer = DataValidation(type='list', formula1='=BuyerList', allow_blank=True, errorStyle='warning',
-                          error='Not on the Lists sheet. Keep it anyway? (Add new buyers there.)',
-                          showErrorMessage=True)
-dv_close = DataValidation(type='list', formula1='"Settled,Cancelled"', allow_blank=True,
-                          error='Choose Settled or Cancelled, or leave blank', showErrorMessage=True)
-dv_money = DataValidation(type='decimal', operator='greaterThanOrEqual', formula1='0', allow_blank=True,
-                          error='Enter an amount in US dollars, 0 or more', showErrorMessage=True)
-dv_date = DataValidation(type='date', operator='between', formula1='DATE(2020,1,1)',
-                         formula2='DATE(2040,12,31)', allow_blank=True,
-                         error='Enter a date, e.g. 30/09/2026', showErrorMessage=True)
-dv_add(bi, dv_item, f'C{B0}:C{B1}')
-dv_add(bi, dv_buyer, f'D{B0}:D{B1}')
-dv_add(bi, dv_close, f'J{B0}:J{B1}')
-dv_add(bi, dv_money, f'E{B0}:E{B1}')
-dv_money.add(f'F{B0}:F{B1}')
-dv_money.add(f'H{B0}:H{B1}')
-dv_add(bi, dv_date, f'B{B0}:B{B1}')
-dv_date.add(f'G{B0}:G{B1}')
-dv_date.add(f'I{B0}:I{B1}')
+    for ref in refs:
+        dv.add(ref)
+for k, name in (('item', 'Item'), ('buyer', 'Buyer'), ('bank', 'Bank')):
+    dv_add(bi, [col_ref(k)], type='list', formula1=f'={name}List', errorStyle='warning',
+           error=f'Not on the Lists sheet. Keep it anyway? (Add a new {name.lower()} there.)')
+dv_add(bi, [col_ref('rtype')], type='list', formula1='"Forward,Spot"',
+       error='Choose Forward or Spot, or leave blank')
+dv_add(bi, [col_ref('close')], type='list', formula1='"Settled,Cancelled"',
+       error='Choose Settled or Cancelled, or leave blank')
+dv_add(bi, [col_ref('rate')], type='decimal', operator='between', formula1='50', formula2='200',
+       error='Enter rupees per US dollar, e.g. 94.25')
+dv_add(bi, [col_ref(k) for k in ('amt', 'adv', 'real')], type='decimal', operator='greaterThanOrEqual',
+       formula1='0', error='Enter an amount in US dollars, 0 or more')
+dv_add(bi, [col_ref(k) for k in ('date', 'advd', 'reald')], type='date', operator='between',
+       formula1='DATE(2020,1,1)', formula2='DATE(2040,12,31)', error='Enter a date, e.g. 30/09/2026')
 
 # colour carries the state; the Status column always says it in words
-rows = f'A{B0}:Q{B1}'
-bi.conditional_formatting.add(f'A{B0}:A{B1}', FormulaRule(
-    formula=[f'$Z{B0}=1'], fill=fill(PINK), font=Font(name=FONT, size=10, bold=True, color=RED),
-    stopIfTrue=True))
-bi.conditional_formatting.add(f'A{B0}:A{B1}', FormulaRule(
-    formula=[f'AND($A{B0}="",$E{B0}<>"")'], fill=fill(PINK)))
-bi.conditional_formatting.add(f'E{B0}:E{B1}', FormulaRule(
-    formula=[f'AND($A{B0}<>"",$E{B0}="")'], fill=fill(PINK)))
-bi.conditional_formatting.add(f'F{B0}:H{B1}', FormulaRule(
-    formula=[f'$X{B0}=1'], fill=fill(PINK)))
-bi.conditional_formatting.add(rows, FormulaRule(
-    formula=[f'$O{B0}="Cancelled"'], font=Font(name=FONT, size=10, color='9AA8AF', strike=True)))
-bi.conditional_formatting.add(rows, FormulaRule(
-    formula=[f'$O{B0}="Realised"'], font=Font(name=FONT, size=10, color='7B8E97')))
-bi.conditional_formatting.add(f'O{B0}:O{B1}', FormulaRule(
-    formula=[f'$O{B0}="Realised"'], font=Font(name=FONT, size=10, bold=True, color=GREEN)))
-bi.conditional_formatting.add(f'P{B0}:Q{B1}', FormulaRule(
-    formula=[f'AND(ISNUMBER($P{B0}),$P{B0}>90)'], font=Font(name=FONT, size=10, bold=True, color=RED)))
+def cf(ref, formula, **k):
+    bi.conditional_formatting.add(ref, FormulaRule(formula=[formula], **k))
+y = {k: f'${C[k]}{B0}' for k in KEYS}
+f10 = lambda **k: Font(name=FONT, size=10, **k)
+whole = f'A{B0}:{get_column_letter(SHOWN)}{B1}'
+cf(col_ref('inv'), f'{y["dp"]}=1', fill=fill(PINK), font=f10(bold=True, color=RED), stopIfTrue=True)
+cf(col_ref('inv'), f'AND({y["inv"]}="",{y["amt"]}<>"")', fill=fill(PINK))
+cf(col_ref('amt'), f'AND({y["inv"]}<>"",{y["amt"]}="")', fill=fill(PINK))
+cf(col_ref('adv'), f'{y["ov"]}=1', fill=fill(PINK))
+cf(col_ref('real'), f'{y["ov"]}=1', fill=fill(PINK))
+cf(col_ref('rtype'), f'AND({y["rx"]}=1,{y["rtype"]}="")', fill=fill(PINK))
+cf(col_ref('rate'), f'AND({y["rx"]}=1,N({y["rate"]})=0)', fill=fill(PINK))
+cf(whole, f'{y["st"]}="Cancelled"', font=f10(color='9AA8AF', strike=True))
+cf(col_ref('st'), f'{y["st"]}="Realised"', font=f10(bold=True, color=GREEN))
+cf(whole, f'OR({y["st"]}="Realised",{y["st"]}="Settled")', font=f10(color='7B8E97'))
+cf(f'{C["days"]}{B0}:{C["age"]}{B1}', f'AND(ISNUMBER({y["days"]}),{y["days"]}>90)', font=f10(bold=True, color=RED))
+for k in ('used', 'val', 'balr'):                 # at today's spot until the bill has its own rate
+    cf(col_ref(k), f'AND({y["op"]}=1,N({y["rate"]})=0)', font=f10(italic=True, color=MUTED))
 
 bi.freeze_panes = f'B{B0}'
-bi.auto_filter.ref = f'A6:Q{B1}'
+bi.auto_filter.ref = f'A6:{get_column_letter(SHOWN)}{B1}'
 bi.print_title_rows = '6:6'
 bi.page_setup.orientation = 'landscape'
 bi.page_setup.paperSize = bi.PAPERSIZE_A4
@@ -734,22 +875,35 @@ bi.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
 # ================================================================ Lists
 li = wb.create_sheet('Lists')
 title(li, 'LISTS — THE DROPDOWNS ON THE BILLS SHEET')
-li['A3'] = 'Add a new item or buyer in the next empty cell; the dropdowns pick it up at once.'
+li['A3'] = 'Three separate lists — names side by side are not linked. Any buyer can go with any item.'
 li['A3'].font = font(9, italic=True, color=MUTED)
-head_row(li, 4, ['Item', 'Buyer'], align_from=9, height=20)
-li.column_dimensions['A'].width = 24
-li.column_dimensions['B'].width = 28
-for i in range(LIST_ROWS):
-    r = L0 + i
-    for col, vals in ((1, ITEMS), (2, BUYERS)):
-        c = li.cell(row=r, column=col, value=vals[i] if i < len(vals) else None)
+for name, col in LIST_COLS.items():
+    L_ = get_column_letter(col)
+    c = li.cell(row=4, column=col, value=name)
+    c.font = font(9, bold=True, color='FFFFFF')
+    c.fill = fill(DEEP)
+    c.border = box
+    c.alignment = Alignment(horizontal='left', vertical='center', indent=1)
+    li.column_dimensions[L_].width = 28 if name == 'Buyer' else 22
+    li.column_dimensions[L_].protection = UNLOCK
+    for i in range(LIST_ROWS):
+        c = li.cell(row=L0 + i, column=col, value=LISTS[name][i] if i < len(LISTS[name]) else None)
         c.font = font(10, color=BLUE_IN)
         c.border = box
         c.protection = UNLOCK
-for col in 'AB':
-    li.column_dimensions[col].protection = UNLOCK
-wb.defined_names.add(DefinedName('ItemList', attr_text=f'OFFSET(Lists!$A${L0},0,0,MAX(1,COUNTA(Lists!$A${L0}:$A${L1})),1)'))
-wb.defined_names.add(DefinedName('BuyerList', attr_text=f'OFFSET(Lists!$B${L0},0,0,MAX(1,COUNTA(Lists!$B${L0}:$B${L1})),1)'))
+        c.alignment = Alignment(horizontal='left', indent=1)
+    li.conditional_formatting.add(f'{L_}{L0}:{L_}{L1}', FormulaRule(      # the same name twice
+        formula=[f'AND({L_}{L0}<>"",COUNTIF({L_}${L0}:{L_}${L1},{L_}{L0})>1)'],
+        fill=fill(PINK), font=f10(color=RED)))
+    wb.defined_names.add(DefinedName(f'{name}List', attr_text=(
+        f'OFFSET(Lists!${L_}${L0},0,0,MAX(1,COUNTA(Lists!${L_}${L0}:${L_}${L1})),1)')))
+for gapc in 'BD':
+    li.column_dimensions[gapc].width = 5
+li.row_dimensions[4].height = 20
+li.freeze_panes = f'A{L0}'
+li.page_setup.paperSize = li.PAPERSIZE_A4
+li.page_setup.fitToWidth, li.page_setup.fitToHeight = 1, 0
+li.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
 
 # ================================================================ Read me
 rm = wb.create_sheet('Read me', 0)
@@ -758,11 +912,14 @@ rm.column_dimensions['A'].width = 2
 rm.column_dimensions['B'].width = 112
 lines = [
     ('h', 'Every day, on the Bills sheet'),
-    ('p', '•  New bill raised — next empty row: invoice no, invoice date, item, buyer, amount (US$).'),
+    ('p', '•  New bill raised — next empty row: invoice no, invoice date, item, buyer, bank, amount (US$).'),
+    ('p', '•  Exchange rate — each bill has its own. Rate booked: Forward, and the booked rate. No booking: Spot, and the'),
+    ('p', '    rate when the bank converts it. Until a rate is typed the bill is valued at today\'s spot, in grey italics.'),
     ('p', '•  Advance received — on that bill\'s row: Advance received (US$) and Advance date.'),
     ('p', '•  Payment realised — Realised (US$) and Realised date. When advance + realised reaches the amount,'),
     ('p', '    the bill turns Realised and leaves the Summary. A part payment leaves it open as Part realised.'),
-    ('p', '•  Bank paid short and nothing more will come — Close as: Settled. The bill closes at the amount received.'),
+    ('p', '•  Finished with, but the amounts do not add up or were not typed (the bank paid short, or the bill has dropped'),
+    ('p', '    off your list) — Close as: Settled. To bring a bill back, clear that cell.'),
     ('p', '•  Bill raised in error or withdrawn — Close as: Cancelled. It stays on the sheet, struck through,'),
     ('p', '    and counts nowhere. Partners can still see that it existed.'),
     ('p', '•  A wrong figure — click the cell and type over it. A line typed by mistake (never a real bill) —'),
@@ -770,10 +927,14 @@ lines = [
     ('n', ''),
     ('h', 'For the partners — the Summary sheet'),
     ('p', '"As at" shows today\'s date by itself. Type a date to report as at another day; type =TODAY() to go back.'),
-    ('p', 'Set US$ → ₹ to the day\'s rate: every rupee figure in the workbook uses that one cell.'),
-    ('p', 'Then File ▸ Export ▸ Create PDF/XPS, "Selected sheet" — one A4 page — or share the workbook itself.'),
-    ('p', 'It shows bills on hand, the amount billed, what has come in against them and the balance, in US$ and ₹;'),
-    ('p', 'the balance by buyer; its age from the invoice date; the advances received; and every open bill.'),
+    ('p', 'Type today\'s spot rate in the yellow cell. It values only the bills that have no rate of their own yet;'),
+    ('p', 'a bill with its own rate never moves. Every rupee total is added up bill by bill.'),
+    ('p', '"Exchange rates" shows how much is booked forward, how much is at spot, and the average rate of each.'),
+    ('p', 'For the PDF — Windows: File ▸ Export ▸ Create PDF/XPS. Mac: File ▸ Save As ▸ PDF ▸ Sheet. One A4 page.'),
+    ('n', ''),
+    ('h', 'Items, buyers and banks — the Lists sheet'),
+    ('p', 'Three separate lists that feed the dropdowns. Any buyer can take any item, so a name goes in once and is never'),
+    ('p', 'paired with an item. A name typed twice turns pink. The Summary totals buyers and items separately.'),
     ('n', ''),
     ('h', 'Status — worked out, never typed'),
     ('p', 'On hand — nothing received yet.'),
@@ -781,41 +942,32 @@ lines = [
     ('p', 'Part realised — some of the bill realised, balance still due.'),
     ('p', 'Amount missing — an invoice no with no amount yet; still listed, so it is not forgotten.'),
     ('p', 'These four are the bills on hand, and the only ones the Summary counts.'),
-    ('p', 'Realised — advance + realised covers the amount, or closed as Settled. Shown grey.'),
+    ('p', 'Realised — advance + realised covers the amount. Shown grey.'),
+    ('p', 'Settled — closed as Settled. Shown grey; the register keeps the bill, with whatever was typed.'),
     ('p', 'Cancelled — closed as Cancelled. Shown grey and struck through.'),
     ('n', ''),
     ('h', 'Checks that flag themselves'),
-    ('p', 'Pink on Bills, and a red line on Summary, when: two rows share an invoice no; a row has an amount but'),
-    ('p', 'no invoice no, or the reverse; or more has been received than was billed. A bill over 90 days old shows red.'),
-    ('p', 'Ageing needs the invoice date — bills without one are counted under "No invoice date".'),
+    ('p', 'Pink on Bills, and a red line on Summary, when: two rows share an invoice no; a row has an amount but no invoice'),
+    ('p', 'no, or the reverse; more has been received than billed; a Forward has no rate, or a rate has no Forward or Spot.'),
+    ('p', 'A bill over 90 days old shows red. Ageing needs the invoice date.'),
     ('n', ''),
     ('h', 'What can be typed into — everything else is locked'),
-    ('b', "'Bills' — the white columns, Invoice no to Note.   'Lists' — items and buyers for the dropdowns."),
-    ('y', "'Summary' — the two yellow cells: As at, and US$ → ₹."),
-    ('k', 'Formulas, headings and formatting are protected, and rows cannot be deleted, so the register'),
-    ('k', 'cannot be broken by accident. Filtering the Bills sheet still works — filter Status to see one kind.'),
-    ('k', 'To print the register itself, filter Status and untick (Blanks) first, so the empty rows stay off the paper.'),
-    ('n', ''),
-    ('h', 'As loaded'),
-    ('p', 'The 23 bills on the list dated 30/09/26, with the three advances (invoices 47, 52 and 53).'),
-    ('p', 'Invoice and advance dates were not on that list — add them to see the ageing.'),
-    ('p', 'Item and buyer are as written: invoice 34 has no buyer, and 34, 44 and 48 show Koyo, Nippon'),
-    ('p', 'and KON as the item. Correct them if those are buyers.'),
+    ('b', "'Bills' — the white columns, Invoice no to Note.   'Lists' — items, buyers and banks."),
+    ('y', "'Summary' — the two yellow cells: As at, and today's spot."),
+    ('p', 'Formulas, headings and formatting are protected, and rows cannot be deleted, so the register'),
+    ('p', 'cannot be broken by accident. Filtering the Bills sheet still works — filter Status to see one kind.'),
+    ('p', 'To print the register itself, filter Status and untick (Blanks) first, so the empty rows stay off the paper.'),
 ]
+if LOADED:
+    lines += [('n', ''), ('h', 'As loaded'), ('p', LOADED),
+              ('p', 'Invoice dates and exchange rates were not on that list — type them on Bills.')]
 r = 4
 for kind, text in lines:
     c = rm.cell(row=r, column=2, value=text)
-    if kind == 'h':
-        c.font = font(10, bold=True, color=DEEP)
-    elif kind == 'b':
-        c.font = font(10, color=BLUE_IN, bold=True)
-    elif kind == 'y':
-        c.font = font(10, color=BLUE_IN, bold=True)
+    c.font = (font(10, bold=True, color=DEEP) if kind == 'h' else
+              font(10, bold=True, color=BLUE_IN) if kind in 'by' else font(10))
+    if kind == 'y':
         rm.cell(row=r, column=1).fill = fill(YELLOW)   # a chip in the gutter
-    elif kind == 'k':
-        c.font = font(10)
-    else:
-        c.font = font(10)
     r += 1
 rm.print_area = f'A1:B{r}'
 rm.page_setup.fitToWidth = 1
@@ -828,15 +980,17 @@ for ws in wb.worksheets:
     ws.protection.password = PASSWORD
     ws.protection.sheet = True
     ws.protection.enable()
-    for flag in ('formatCells', 'formatColumns', 'formatRows', 'insertRows', 'insertColumns',
-                 'deleteRows', 'deleteColumns', 'insertHyperlinks', 'sort', 'pivotTables',
-                 'objects', 'scenarios'):
-        setattr(ws.protection, flag, True)
+    for flag_ in ('formatCells', 'formatColumns', 'formatRows', 'insertRows', 'insertColumns',
+                  'deleteRows', 'deleteColumns', 'insertHyperlinks', 'sort', 'pivotTables',
+                  'objects', 'scenarios'):
+        setattr(ws.protection, flag_, True)
     ws.protection.autoFilter = False
     ws.protection.selectLockedCells = False
     ws.protection.selectUnlockedCells = False
 wb.security = WorkbookProtection(workbookPassword=PASSWORD, lockStructure=True)
 wb.active = wb.index(su)
 wb.save(OUT)
-print(f'wrote {OUT}: {len(BILLS)} bills, {len(ITEMS)} items, {len(BUYERS)} buyers, '
-      f'{BILL_ROWS} register rows')
+print(f'wrote {OUT}: {len(BILLS)} bills; ' + ', '.join(f'{len(v)} {k.lower()}s' for k, v in LISTS.items())
+      + f'; spot {SPOT}')
+if ON_HAND:
+    print(f'on-hand list: {len(added_on)} added, {len(updated)} updated, {len(closed_off)} closed as Settled')
