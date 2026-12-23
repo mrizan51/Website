@@ -2,6 +2,7 @@
  "note": "Bills on hand, from the handwritten list dated 11/12/26 headed 'Federal Bank'. [invoice, item, buyer, amount US$, note]",
  "date": "11/12/2026",
  "bank": "Federal Bank",
+ "left_off": "paid",
  "bills": [
   ["PEI/65/2026-27", "Tuna",     "Zoom",         47850.00, ""],
   ["PEI/68/2026-27", "HOSO",     "New Wind",     59546.25, ""],

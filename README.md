@@ -225,8 +225,8 @@ node tools/build-bills-docx.js bills/PEI-Bills-on-Hand.docx --fx 90 --date 30.09
 [`bills-register/PEI-Bills-Register.xlsx`](bills-register/PEI-Bills-Register.xlsx)
 keeps the bills day by day, for the partners: four sheets, room for 1,000 bills.
 It holds the 10 bills on hand at Federal Bank on the list of 11/12/2026,
-US$ 863,439.55, and the 23 from 30/09/2026, closed as *Settled* because the new
-list no longer has them.
+US$ 863,439.55, and the 23 from 30/09/2026, all paid and recorded as realised in
+full; their payment dates and rates have not been entered.
 
 | Sheet | What it is |
 |---|---|
@@ -260,7 +260,8 @@ received than billed, a forward with no rate, and a rate with no Forward or Spot
 Locks are as on the other workbooks.
 
 A new bills-on-hand list goes in as a small JSON file: bills on it are added or
-updated, open bills it leaves out are closed as *Settled* with a note.
+updated, open bills it leaves out are closed as *Settled* with a note, or recorded
+as paid in full where the file says `"left_off": "paid"`.
 
 ```
 python tools/build-bills-xlsx.py out.xlsx --from <live.xlsx> [--on-hand tools/bills-on-hand-2026-12-11.json]

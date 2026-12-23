@@ -183,7 +183,8 @@ def day(put):
     put(o[6], kind='Spot', rate=93.9, real=49880)            # paid in full
     put(o[7], close='Cancelled')
     put(o[8], item='Tuna')                                   # a shrimp buyer taking tuna
-    put(row[closed[0]], close=None)                          # a settled bill brought back
+    put(row[closed[0]], close=None, real=None)               # a closed bill brought back
+    put(row[closed[1]], real=100, close='Settled')           # paid short, nothing more to come
     put(last + 1, inv='PEI/77/2026-27', item='Shrimp', buyer='Zoom', amt=60000, kind='Forward', rate=95.5)
     put(last + 2, inv='PEI/77/2026-27', item='Mackerel', buyer='Koyo', amt=1000)      # repeated number
     put(last + 3, inv='PEI/78/2026-27', item='Tuna', buyer='Irfan')                   # amount to come

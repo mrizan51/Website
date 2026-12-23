@@ -26,8 +26,9 @@ its own list and its own table on the Summary.
 
 A bill is never deleted to close it — it is realised, settled or cancelled, so
 the register keeps its whole history. Clearing a row is for a line typed in
-error. A list given with --on-hand closes the open bills it leaves out (as
-Settled, with a note saying so) rather than removing them.
+error. A list given with --on-hand closes the open bills it leaves out rather
+than removing them: as Settled, with a note saying so, or, where the list says
+"left_off": "paid", as realised in full.
 """
 import sys, os, re, json, datetime
 from openpyxl import Workbook, load_workbook
@@ -274,14 +275,18 @@ key = lambda v: re.sub(r'\s+', '', str(v or '')).upper()
 closed_off, added_on, updated = [], [], []
 if ON_HAND:
     L = json.load(open(ON_HAND, encoding='utf-8'))
+    PAID = L.get('left_off') == 'paid'
     byinv = {key(b['inv']): b for b in BILLS if b.get('inv')}
     listed = {key(b[0]) for b in L['bills']}
     for b in BILLS:
         n = lambda k: b.get(k) or 0
         is_open = not b.get('close') and (b.get('amt') is None or n('amt') - n('adv') - n('real') > 0.005)
         if is_open and key(b.get('inv')) not in listed:
-            b['close'] = 'Settled'
-            b['note'] = ' · '.join(x for x in (b.get('note'), f"Off list {L['date'][:6]}{L['date'][-2:]}") if x)
+            if PAID and b.get('amt') is not None:         # known to be paid: the balance came in
+                b['real'], note = round(n('amt') - n('adv'), 2), 'Paid'
+            else:
+                b['close'], note = 'Settled', f"Off list {L['date'][:6]}{L['date'][-2:]}"
+            b['note'] = ' · '.join(x for x in (b.get('note'), note) if x)
             closed_off.append(b)
     for inv, item, buyer, amt, note in L['bills']:
         b = byinv.get(key(inv))
@@ -298,7 +303,7 @@ if ON_HAND:
         LISTS['Bank'].append(L['bank'])
     LOADED = (f"The {len(L['bills'])} bills on the list dated {L['date']}"
               + (f" ({L['bank']})" if L.get('bank') else '') + '. '
-              + (f'{len(closed_off)} earlier bills not on it are closed as Settled, not deleted.' if closed_off else ''))
+              + (f"{len(closed_off)} earlier bills not on it are {'recorded as paid in full' if PAID else 'closed as Settled'}, not deleted." if closed_off else ''))
 
 # Each list holds a name once, whatever the source held
 for name, vals in LISTS.items():
@@ -993,4 +998,4 @@ wb.save(OUT)
 print(f'wrote {OUT}: {len(BILLS)} bills; ' + ', '.join(f'{len(v)} {k.lower()}s' for k, v in LISTS.items())
       + f'; spot {SPOT}')
 if ON_HAND:
-    print(f'on-hand list: {len(added_on)} added, {len(updated)} updated, {len(closed_off)} closed as Settled')
+    print(f'on-hand list: {len(added_on)} added, {len(updated)} updated, {len(closed_off)} closed as ' + ('paid' if PAID else 'Settled'))
